@@ -4,7 +4,13 @@ import {
   BuilderArgumentMismatchError,
   UnsupportedForProtocolVersionError,
 } from "../errors";
-import { MessageType, type CrosschainMessage } from "../messages";
+import {
+  MessageType,
+  MessageTypeV3_3,
+  messageV3_3,
+  type CrosschainMessage,
+  type MessageManifest,
+} from "../messages";
 import {
   centrifugeIdFromPoolId,
   PROTOCOL_VERSION_V3_2,
@@ -364,33 +370,61 @@ export function crosschainTransferShares(
       `network ${destination})`,
   };
 
-  const hubCentrifugeId = centrifugeIdFromPoolId(args.poolId);
-
   return {
     to: call.to,
     data: call.data,
     value: 0n,
     calls: [call],
-    messages:
-      ctx.protocolVersion !== PROTOCOL_VERSION_V3_2
-        ? undefined
-        : ctx.centrifugeId === hubCentrifugeId
-          ? {
-              [destination]: [
-                {
-                  type: MessageType.ExecuteTransferShares,
-                  poolId: args.poolId,
-                },
-              ],
-            }
-          : {
-              [hubCentrifugeId]: [
-                {
-                  type: MessageType.InitiateTransferShares,
-                  poolId: args.poolId,
-                },
-              ],
-            },
+    messages: transferManifest(ctx, args.poolId, destination, {
+      extraGasLimit,
+      remoteExtraGasLimit,
+    }),
+  };
+}
+
+/**
+ * From the hub chain the hub sends `ExecuteTransferShares` to the destination;
+ * from a spoke the spoke sends `InitiateTransferShares` to the hub, and the
+ * hub's own leg is not paid from this transaction. On v3.3 each carries the
+ * extra gas the call forwards (`remoteExtraGasLimit` and `extraGasLimit`
+ * respectively), which `GasService` adds to its cost, as the SDK's
+ * `#tokenBridgeMessages` declares them.
+ */
+function transferManifest(
+  ctx: ProtocolContext,
+  poolId: string,
+  destination: number,
+  gas: { extraGasLimit: bigint; remoteExtraGasLimit: bigint },
+): MessageManifest {
+  const hubCentrifugeId = centrifugeIdFromPoolId(poolId);
+  const fromHub = ctx.centrifugeId === hubCentrifugeId;
+  const to = fromHub ? destination : hubCentrifugeId;
+  if (ctx.protocolVersion === PROTOCOL_VERSION_V3_3) {
+    return {
+      [to]: [
+        fromHub
+          ? messageV3_3(
+              MessageTypeV3_3.ExecuteTransferShares,
+              poolId,
+              gas.remoteExtraGasLimit,
+            )
+          : messageV3_3(
+              MessageTypeV3_3.InitiateTransferShares,
+              poolId,
+              gas.extraGasLimit,
+            ),
+      ],
+    };
+  }
+  return {
+    [to]: [
+      {
+        type: fromHub
+          ? MessageType.ExecuteTransferShares
+          : MessageType.InitiateTransferShares,
+        poolId,
+      },
+    ],
   };
 }
 

@@ -1,4 +1,5 @@
 import { encodePacked, toHex, type Hex } from "viem";
+import { PROTOCOL_VERSION_V3_3 } from "../types";
 
 /**
  * The protocol's cross-chain message discriminators (v3.2), as the first byte
@@ -156,8 +157,88 @@ export interface CrosschainMessage {
  * arguments, exactly like the calldata beside it.
  */
 export type MessageManifest = Readonly<
-  Record<number, readonly CrosschainMessage[]>
+  Record<number, readonly ManifestMessage[]>
 >;
+
+/**
+ * A message under its v3.3 ordinal, for a call v3.3 introduced
+ * (`ManagerCallFromHub`, `UpdateManager`, ...). Mirrors the SDK's
+ * `MessageV3_3`: the `protocolVersion` tag keeps it apart from the v3.2
+ * descriptors, whose ordinals overlap (v3.3's `ManagerCallFromHub` is v3.2's
+ * `SetMaxAssetPriceAge`).
+ */
+export interface CrosschainMessageV3_3 {
+  readonly protocolVersion: "3.3";
+  readonly type: MessageTypeV3_3;
+  /** Raw pool id (uint64 decimal string). */
+  readonly poolId: string;
+  /** `UpdateVault` only. */
+  readonly subtype?: number;
+  /** Share transfers and hub manager calls: `GasService` adds it to the message's gas. */
+  readonly extraGasLimit?: bigint;
+}
+
+/**
+ * One entry of a {@link MessageManifest}. A v3.2 descriptor on a v3.3 call is
+ * priced under its v3.3 ordinal ({@link toMessageTypeV3_3}), so call sites
+ * whose message survived unchanged keep declaring it the v3.2 way.
+ */
+export type ManifestMessage = CrosschainMessage | CrosschainMessageV3_3;
+
+/** A {@link CrosschainMessageV3_3} descriptor; `extraGasLimit` is kept only when non-zero. */
+export function messageV3_3(
+  type: MessageTypeV3_3,
+  poolId: string,
+  extraGasLimit?: bigint,
+): CrosschainMessageV3_3 {
+  return {
+    protocolVersion: "3.3",
+    type,
+    poolId,
+    ...(extraGasLimit !== undefined && extraGasLimit > 0n
+      ? { extraGasLimit }
+      : {}),
+  };
+}
+
+/**
+ * The canonical empty payload of one manifest entry, priced for a call on
+ * `protocolVersion`. Mirrors the SDK's `emptyMessage(type, protocolVersion)`
+ * step for step, so both paths hand `GasService` the same bytes: a v3.3-tagged
+ * message is encoded under its own ordinal and refused on any other version, a
+ * v3.2 descriptor on v3.3 is renumbered, and a v3.2 type v3.3 removed throws
+ * rather than pricing a different message.
+ */
+export function manifestMessagePayload(
+  message: ManifestMessage,
+  protocolVersion: string,
+): Hex {
+  if ("protocolVersion" in message) {
+    if (protocolVersion !== PROTOCOL_VERSION_V3_3) {
+      throw new MessageArgumentError(
+        `manifestMessagePayload: ${MessageTypeV3_3[message.type] ?? String(message.type)} ` +
+          `exists on protocol v3.3 only, but is priced for ${protocolVersion}`,
+      );
+    }
+    const carriesPoolId =
+      isPoolDependentV3_3(message.type) ||
+      message.type === MessageTypeV3_3.SetPoolAdapters;
+    return emptyMessageV3_3(
+      message.type,
+      carriesPoolId ? message.poolId : undefined,
+      message.subtype,
+      message.extraGasLimit,
+    );
+  }
+  if (protocolVersion === PROTOCOL_VERSION_V3_3) {
+    return emptyMessageV3_3(
+      toMessageTypeV3_3(message.type),
+      message.poolId,
+      message.type === MessageType.UpdateVault ? message.subtype : undefined,
+    );
+  }
+  return emptyMessagePayload(message);
+}
 
 /** True iff `type`'s payload carries a pool id (and so needs one). */
 export function isPoolDependent(type: MessageType): boolean {

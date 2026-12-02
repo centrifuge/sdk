@@ -1,12 +1,7 @@
 import { toFunctionSelector } from 'viem'
 import type { AbiParameter } from 'viem'
 import type { HexString } from '../types/index.js'
-import type {
-  CatalogAction,
-  CatalogTemplate,
-  CatalogVariable,
-  MarketplaceWorkflow,
-} from '../types/workflow.js'
+import type { CatalogAction, CatalogTemplate, CatalogVariable, MarketplaceWorkflow } from '../types/workflow.js'
 import { MAGIC_VARIABLE_KEYS } from './variables.js'
 import { checkDuplicateWorkflowIds, validateCatalogWorkflow } from './workflowRules.js'
 import type { CatalogWorkflowEntry, RuleViolation } from './workflowRules.js'
@@ -322,6 +317,15 @@ function childScopeVariables(
     if (!boundValue.startsWith('$')) continue
 
     const parentName = boundValue.slice(1)
+    const parentNameKind = childKinds.get(parentName)
+    if (parentNameKind === 'configurable' || parentNameKind === 'runtime') {
+      throw new Error(
+        `buildWorkflowDefinitionFromCatalog: ${describe} binds "${childName}" to "$${parentName}" through useTemplate.map, ` +
+          `but the callback template declares "${parentName}" ${parentNameKind} — that value is set by ` +
+          `${parentNameKind === 'configurable' ? 'the hub manager at policy creation' : 'the strategist at execution'}, ` +
+          `not by the enclosing workflow`
+      )
+    }
     const parentValue = parentVariables[parentName]
     if (parentValue !== undefined) scope[parentName] = parentValue
   }
@@ -539,7 +543,8 @@ export function parseMarketplaceCatalog(raw: unknown): ParsedMarketplaceCatalog 
  *   - in workflow.variables (strip $)  → literal  (resolved, pinned in bitmap)
  *   - in MAGIC_VARIABLE_KEYS           → magic    (resolved from poolContext)
  *   - appears as action.returns        → runtime  (computed by weiroll during execution)
- *   - anything else                    → runtime  (filled by user before execution)
+ *   - declared runtime                 → runtime  (filled by user before execution)
+ *   - anything else                    → rejected
  *
  * Bare `input: []` values are treated as runtime inputs too:
  *   - use catalog `runtimeVariables` when the mapping is unambiguous
@@ -557,8 +562,14 @@ export function buildWorkflowDefinitionFromCatalog(
   workflow: MarketplaceWorkflow,
   options: BuildWorkflowDefinitionFromCatalogOptions = {}
 ): WorkflowDefinition {
-  const templates = options.templates ?? workflow.templates ?? {}
+  return buildCatalogScope(workflow, options.templates ?? workflow.templates ?? {}, new Set())
+}
 
+function buildCatalogScope(
+  workflow: MarketplaceWorkflow,
+  templates: Record<string, CatalogTemplate>,
+  boundNames: ReadonlySet<string>
+): WorkflowDefinition {
   // Tagged variable kinds (explicit-input-kinds format): every $variable an input references
   // is declared with a kind. pinned values come in via workflow.variables; configurable/runtime
   // are classified from the kind here. Magic and `returns` names are implicit (not declared).
@@ -601,6 +612,17 @@ export function buildWorkflowDefinitionFromCatalog(
     computedVarSet.add(action.returns)
   }
   const computedRuntimeKeys = new Set([...computedVarSet].map(stripVariablePrefix))
+
+  function isDeclaredReference(raw: string): boolean {
+    const key = stripVariablePrefix(raw)
+    return (
+      MAGIC_KEY_SET.has(raw) ||
+      workflow.variables[key] !== undefined ||
+      kindByName.has(key) ||
+      computedRuntimeKeys.has(key) ||
+      boundNames.has(key)
+    )
+  }
 
   const slotMap = new Map<string, number>()
   const stateSlots: WorkflowStateSlot[] = []
@@ -667,6 +689,10 @@ export function buildWorkflowDefinitionFromCatalog(
         // hub-manager-set at policy creation; one slot per configurable variable (keyed by name).
         canonical = `configurable:${key}`
         slot = { type: 'configurable', key, label: fallbackLabel(label, key, parameter), parameter, ...metadata }
+      } else if (!isDeclaredReference(raw)) {
+        throw new Error(
+          `buildWorkflowDefinitionFromCatalog: workflow "${workflow.workflowRef}" input "${raw}" is not a declared template variable, workflow variable, magic variable or action return`
+        )
       } else {
         // kind === 'runtime' (strategist) or a computed `returns` (written by the VM). Both are
         // runtime slots; computed ones are excluded from the user-facing runtimeVariables below.
@@ -814,6 +840,17 @@ export function buildWorkflowDefinitionFromCatalog(
         // `configurable` value the hub manager believes they are setting, or a `runtime` value the
         // strategist supplies, was silently replaced by whatever the catalog author wrote, inside
         // callback bytes that the review surface does not expand.
+        const mappedNames = new Set<string>()
+        for (const value of Object.values(inp.useTemplate.map ?? {})) {
+          if (!value.startsWith('$')) continue
+          if (!isDeclaredReference(value)) {
+            throw new Error(
+              `buildWorkflowDefinitionFromCatalog: workflow "${workflow.workflowRef}" action ${actionIndex} input ${inputIndex} useTemplate.map value "${value}" is not a declared template variable, workflow variable, magic variable or action return`
+            )
+          }
+          mappedNames.add(stripVariablePrefix(value))
+        }
+
         const childVariables = childScopeVariables(
           workflow.variables ?? {},
           template,
@@ -836,7 +873,7 @@ export function buildWorkflowDefinitionFromCatalog(
           actions: applyUseTemplateMap(template.actions, inp.useTemplate.map ?? {}),
           runtimeVariables: (template.variables ?? []).filter((v) => v.kind === 'runtime').map((v) => v.name),
         }
-        const templateDefinition = buildWorkflowDefinitionFromCatalog(templateWorkflow, { templates })
+        const templateDefinition = buildCatalogScope(templateWorkflow, templates, mappedNames)
         return getOrAddSlot(`template:${actionIndex}:${inputIndex}:${templateName}`, {
           type: 'template',
           workflow: templateDefinition,

@@ -110,6 +110,26 @@ describe('utils/catalog', () => {
     expect(() => buildWorkflowDefinitionFromCatalog(workflow)).to.throw('pinned variable "router" has no value')
   })
 
+  it('rejects an undeclared input reference instead of turning it into an unreviewed runtime slot', () => {
+    for (const parameter of ['uint256', 'bytes']) {
+      const workflow = tagged(
+        'undeclared-input',
+        [{ name: 'router', kind: 'pinned' }],
+        [
+          {
+            target: '$router',
+            selector: `function poke(${parameter})`,
+            inputs: [{ parameter, label: 'Value', input: ['$undeclared'] }],
+          },
+        ],
+        { router: ADDRESS_A }
+      )
+      expect(() => buildWorkflowDefinitionFromCatalog(workflow), parameter).to.throw(
+        'input "$undeclared" is not a declared template variable'
+      )
+    }
+  })
+
   it('uses FLAG_RAW for non-variable-length dynamic types (tuple arrays) sourced from a configurable', () => {
     const selector = toFunctionSelector('function open(uint64,bytes16,(address,uint256)[])')
     const workflow = tagged(
@@ -977,6 +997,75 @@ describe('utils/catalog — catalog integrity hardening', () => {
     expect(() => buildWorkflowDefinitionFromCatalog(nested('runtime', { minOut: '$minOut' }))).to.throw(
       /declares it runtime/
     )
+  })
+
+  it('rejects a useTemplate.map entry whose parent name collides with a child configurable or runtime name', () => {
+    expect(() => buildWorkflowDefinitionFromCatalog(nested('configurable', { venue: '$minOut' }))).to.throw(
+      /declares "minOut" configurable/
+    )
+    expect(() => buildWorkflowDefinitionFromCatalog(nested('runtime', { venue: '$minOut' }))).to.throw(
+      /declares "minOut" runtime/
+    )
+  })
+
+  it('rejects a useTemplate.map value the parent never declared, so it cannot become an unreviewed runtime input', () => {
+    expect(() =>
+      buildWorkflowDefinitionFromCatalog(nested('param', { venue: '$target', minOut: '$undeclared' }))
+    ).to.throw(/useTemplate.map value "\$undeclared" is not a declared/)
+  })
+
+  it('keeps a parent runtime value mapped into a callback as a runtime slot of the child', () => {
+    const templates: Record<string, CatalogTemplate> = {
+      outer: {
+        variables: [
+          { name: 'target', kind: 'pinned' },
+          { name: 'amount', kind: 'runtime' },
+        ],
+        actions: [
+          {
+            target: '$target',
+            selector: 'function flash(bytes data)',
+            inputs: [
+              {
+                parameter: 'bytes',
+                label: 'Callback',
+                input: [],
+                useTemplate: { template: 'child', map: { venue: '$target', size: '$amount' } },
+              },
+            ],
+          },
+        ],
+      },
+      child: {
+        variables: [
+          { name: 'venue', kind: 'param' },
+          { name: 'size', kind: 'param' },
+        ],
+        actions: [
+          {
+            target: '$venue',
+            selector: 'function swap(uint256 size)',
+            inputs: [{ parameter: 'uint256', label: 'Size', input: ['$size'] }],
+          },
+        ],
+      },
+    }
+    const workflow = {
+      workflowRef: 'outer_wf',
+      name: 'Outer',
+      template: 'outer',
+      chainId: 1,
+      variables: { target: ADDRESS_A },
+      workflowId: `0x${'0'.repeat(64)}`,
+      version: 1,
+      actions: templates.outer!.actions,
+      templates,
+    } as unknown as MarketplaceWorkflow
+
+    const child = childOf(workflow)
+    const amount = child.state.find((slot) => 'key' in slot && slot.key === 'amount')
+    expect(amount?.type).to.equal('runtime')
+    expect(child.runtimeVariables).to.deep.equal(['amount'])
   })
 
   it('still binds a child param through the parent map', () => {

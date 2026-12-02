@@ -1,7 +1,12 @@
 import { encodeAbiParameters, encodeFunctionData, type Address } from "viem";
 
 import { BuilderArgumentMismatchError } from "../errors";
-import { MessageType, type CrosschainMessage } from "../messages";
+import {
+  MessageType,
+  MessageTypeV3_3,
+  messageV3_3,
+  type ManifestMessage,
+} from "../messages";
 import {
   PROTOCOL_VERSION_V3_3,
   type BuiltProtocolCall,
@@ -247,10 +252,16 @@ export function updateBalanceSheetManagers(
           refundAddress: args.refundAddress,
         }).calls ?? [],
     );
-    return batched(ctx, calls, undefined);
+    const messages: Record<number, ManifestMessage[]> = {};
+    for (const { centrifugeId } of validated) {
+      (messages[centrifugeId] ??= []).push(
+        messageV3_3(MessageTypeV3_3.UpdateManager, args.poolId),
+      );
+    }
+    return batched(ctx, calls, messages);
   }
 
-  const messages: Record<number, CrosschainMessage[]> = {};
+  const messages: Record<number, ManifestMessage[]> = {};
   for (const { centrifugeId } of validated) {
     const forNetwork = (messages[centrifugeId] ??= []);
     forNetwork.push({
@@ -356,11 +367,12 @@ export function registerOnOffRamp(
       label: `Hub.managerCall (AccountingToken: grant ${address} mint rights)`,
       refundAddress: args.refundAddress,
     });
-    return batched(
-      ctx,
-      [...(register.calls ?? []), ...(grant.calls ?? [])],
-      undefined,
-    );
+    return batched(ctx, [...(register.calls ?? []), ...(grant.calls ?? [])], {
+      [centrifugeId]: [
+        messageV3_3(MessageTypeV3_3.UpdateManager, args.poolId),
+        messageV3_3(MessageTypeV3_3.ManagerCallFromHub, args.poolId),
+      ],
+    });
   }
 
   const grantMinter = hubCall(
@@ -424,7 +436,7 @@ function hubCall(
 function batched(
   ctx: ProtocolContext,
   calls: readonly ProtocolCall[],
-  messages: Record<number, readonly CrosschainMessage[]> | undefined,
+  messages: Record<number, readonly ManifestMessage[]> | undefined,
 ): BuiltProtocolCall {
   return {
     to: ctx.addresses.hub,

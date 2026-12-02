@@ -3,7 +3,12 @@ import {
   BuilderArgumentMismatchError,
   UnsupportedForProtocolVersionError,
 } from "../errors";
-import { MessageType, type CrosschainMessage } from "../messages";
+import {
+  MessageType,
+  MessageTypeV3_3,
+  messageV3_3,
+  type ManifestMessage,
+} from "../messages";
 import {
   PROTOCOL_VERSION_V3_2,
   PROTOCOL_VERSION_V3_3,
@@ -245,7 +250,7 @@ export function deployVault(
   );
 
   const calls: ProtocolCall[] = [];
-  const messages: CrosschainMessage[] = [];
+  const messages: ManifestMessage[] = [];
 
   if (args.kind === "syncDeposit") {
     const syncManager = requireSpokeAddress(
@@ -253,10 +258,7 @@ export function deployVault(
       "syncManager",
       "deployVault",
     );
-    messages.push({
-      type: MessageType.TrustedContractUpdate,
-      poolId: args.poolId,
-    });
+    messages.push(managerMessage(ctx, args.poolId));
     calls.push(
       maxReserveCall(
         ctx,
@@ -326,6 +328,7 @@ export function deployVault(
       poolId: args.poolId,
       subtype: VAULT_UPDATE_KIND.deployAndLink,
     },
+    ...setVaultMessages(ctx, args.poolId),
   );
 
   return batched(ctx, calls, { [spokeCentrifugeId]: messages });
@@ -395,7 +398,7 @@ export function updateVaults(
   }
 
   const calls: ProtocolCall[] = [];
-  const messages: CrosschainMessage[] = [];
+  const messages: ManifestMessage[] = [];
   const spokeCentrifugeId = requireCentrifugeId(
     args.spoke.centrifugeId,
     "updateVaults.spoke.centrifugeId",
@@ -432,11 +435,14 @@ export function updateVaults(
         ),
       );
     }
-    messages.push({
-      type: MessageType.UpdateVault,
-      poolId: args.poolId,
-      subtype: VAULT_UPDATE_KIND.unlink,
-    });
+    messages.push(
+      {
+        type: MessageType.UpdateVault,
+        poolId: args.poolId,
+        subtype: VAULT_UPDATE_KIND.unlink,
+      },
+      ...setVaultMessages(ctx, args.poolId),
+    );
   }
 
   for (const [index, ref] of link.entries()) {
@@ -473,11 +479,14 @@ export function updateVaults(
         ),
       );
     }
-    messages.push({
-      type: MessageType.UpdateVault,
-      poolId: args.poolId,
-      subtype: VAULT_UPDATE_KIND.link,
-    });
+    messages.push(
+      {
+        type: MessageType.UpdateVault,
+        poolId: args.poolId,
+        subtype: VAULT_UPDATE_KIND.link,
+      },
+      ...setVaultMessages(ctx, args.poolId),
+    );
   }
 
   if (args.maxReserve !== undefined) {
@@ -506,10 +515,7 @@ export function updateVaults(
         refund,
       ),
     );
-    messages.push({
-      type: MessageType.TrustedContractUpdate,
-      poolId: args.poolId,
-    });
+    messages.push(managerMessage(ctx, args.poolId));
   }
 
   return batched(ctx, calls, { [spokeCentrifugeId]: messages });
@@ -728,6 +734,27 @@ function hubCall(
 }
 
 /**
+ * The message a sync manager update sends: a `TrustedContractUpdate` through
+ * `Hub.updateContract` on v3.2, a `ManagerCallFromHub` through
+ * `Hub.managerCall` on v3.3. Every manager call built here carries no extra gas.
+ */
+function managerMessage(ctx: ProtocolContext, poolId: string): ManifestMessage {
+  return ctx.protocolVersion === PROTOCOL_VERSION_V3_3
+    ? messageV3_3(MessageTypeV3_3.ManagerCallFromHub, poolId)
+    : { type: MessageType.TrustedContractUpdate, poolId };
+}
+
+/** v3.3's registrar `SetVault` is its own `managerCall`, so its own message; v3.2 sends none. */
+function setVaultMessages(
+  ctx: ProtocolContext,
+  poolId: string,
+): ManifestMessage[] {
+  return ctx.protocolVersion === PROTOCOL_VERSION_V3_3
+    ? [messageV3_3(MessageTypeV3_3.ManagerCallFromHub, poolId)]
+    : [];
+}
+
+/**
  * Wrap the built calls into the `BuiltProtocolCall` envelope: one call is sent
  * verbatim, two or more as `multicall(bytes[])`, `calls` carries the per-call
  * decode labels onto `RawTx.metadata.innerCalls`, and `messages` carries the
@@ -736,7 +763,7 @@ function hubCall(
 function batched(
   ctx: ProtocolContext,
   calls: readonly ProtocolCall[],
-  messages: Record<number, readonly CrosschainMessage[]>,
+  messages: Record<number, readonly ManifestMessage[]>,
 ): BuiltProtocolCall {
   return {
     to: ctx.addresses.hub,
@@ -746,7 +773,7 @@ function batched(
     ),
     value: 0n,
     calls,
-    ...(ctx.protocolVersion === PROTOCOL_VERSION_V3_2 ? { messages } : {}),
+    messages,
   };
 }
 
@@ -909,6 +936,11 @@ export function updateVault(
       `Hub.updateVault (${args.kind})`,
     ),
   ];
+  const updateVaultMessage: ManifestMessage = {
+    type: MessageType.UpdateVault,
+    poolId: args.poolId,
+    subtype: VAULT_UPDATE_KIND[args.kind],
+  };
   if (ctx.protocolVersion === PROTOCOL_VERSION_V3_3) {
     if (args.spoke === undefined) {
       throw new BuilderArgumentMismatchError(
@@ -946,14 +978,16 @@ export function updateVault(
         refund,
       ),
     );
+    return batched(ctx, calls, {
+      [spokeCentrifugeId]: [
+        updateVaultMessage,
+        ...setVaultMessages(ctx, args.poolId),
+      ],
+    });
   }
   return batched(ctx, calls, {
     [requireCentrifugeId(ctx.centrifugeId, "updateVault.centrifugeId")]: [
-      {
-        type: MessageType.UpdateVault,
-        poolId: args.poolId,
-        subtype: VAULT_UPDATE_KIND[args.kind],
-      },
+      updateVaultMessage,
     ],
   });
 }

@@ -737,7 +737,12 @@ describe("the poolManagers enum spelling", () => {
   function publicApi(nodes: unknown[]) {
     return createGraphqlQueries({
       target: "public-api",
-      execute: async () => ({ poolManagers: { nodes } }),
+      execute: async () => ({
+        poolManagers: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes,
+        },
+      }),
     });
   }
 

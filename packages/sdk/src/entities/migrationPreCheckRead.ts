@@ -260,7 +260,10 @@ export function candidatesFor(root: Centrifuge, pool: Pool): PreCheckCandidates 
     )
   let messages: Promise<Awaited<ReturnType<PreCheckCandidates['messages']>>> | null = null
   let spokeSetRead: ReturnType<Pool['migrationSpokeCandidates']> | null = null
-  const spokeSet = () => (spokeSetRead ??= pool.migrationSpokeCandidates())
+  const spokeSet = () =>
+    (spokeSetRead ??= firstValueFrom(pool.migration()).then((migration) =>
+      pool.migrationSpokeCandidates(migration?.spokes.map((spoke) => spoke.centrifugeId) ?? [])
+    ))
   return {
     async spokes() {
       return activeSpokesOf(await spokeSet())

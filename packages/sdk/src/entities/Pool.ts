@@ -11,7 +11,7 @@ import {
   takeWhile,
   timeout,
 } from 'rxjs'
-import { encodeFunctionData, fromHex, getContract, keccak256, toHex } from 'viem'
+import { encodeFunctionData, fromHex, keccak256, toHex } from 'viem'
 import {
   ABIS_V3_3,
   assertDeployedContractVersion,
@@ -52,6 +52,8 @@ import {
 } from '../utils/authorizationCalldata.js'
 import type { PoolAuthorizationList } from '../utils/authorizationFold.js'
 import { NATIONAL_CURRENCY_METADATA } from '../utils/currencies.js'
+import { simulateCalls } from '../utils/simulateCalls.js'
+import { workflowDefinitionHash } from '../utils/workflowDefinitionHash.js'
 import { migratePoolMetadataToV2, parsePoolMetadataV2 } from '../utils/poolMetadataMigration.js'
 import {
   addMessageForEnabledTarget,
@@ -81,9 +83,35 @@ import {
   type PolicyEntryInput,
 } from '../utils/workflowExecute.js'
 import { Basin } from './Basin.js'
+import { computePolicyRoot } from './OnchainPM.js'
+import {
+  assertRootReproduces,
+  compileLeaf,
+  enforcedLeaves,
+  knownHashes,
+  leafDiff,
+  pinnedArtifactDrift,
+  readPolicyRoot,
+  resolvePolicyEntries,
+  type LeafContext,
+  type WorkflowPolicyLeaf,
+  type WorkflowPolicyResetPreview,
+} from './workflowPolicyRoot.js'
 import { Entity } from './Entity.js'
 import { CLAIMS_METHOD, noSettlementError, planClaims } from './claimsAfterExecution.js'
 import { describeGroup, parseGroup, planGroup } from './hubExecution.js'
+import {
+  assertDeployable,
+  assertGroupInstalls,
+  assertInstallable,
+  deployedPolicyOf,
+  encodeNewHubPolicy,
+  previewHubPolicyAt,
+  readHubPolicyDependencies,
+  type HubPolicyConfig,
+  type HubPolicyDependencies,
+  type HubPolicyPreview,
+} from './hubPolicyInstall.js'
 import { parseSchedule, planSchedule } from './hubScheduling.js'
 import {
   readAuthorizations,
@@ -212,51 +240,10 @@ export type AdapterStatus = {
   crosschainInProgress: AdapterProgress
 }
 
-/**
- * Reject a catalog entry that no longer matches what a policy entry pinned when it was whitelisted.
- *
- * A policy entry stores a name (`workflowRef`) plus the artifact it was approved against
- * (`workflowId`, `version`, `catalogCid`). The catalog is republished with regenerated ids, so
- * resolving by name alone let an unrelated add or remove silently re-sign a strategist's root over
- * a *different* script than the one that was reviewed — the operator sees "remove workflow B" and
- * signs a root that also re-authorizes a changed workflow A. Re-pinning has to be a deliberate act
- * ("update workflow"), not a side effect of editing a neighbour.
- *
- * Entries written before these fields existed carry no pin and are resolved by name as before.
- */
 const ZERO_ROOT = `0x${'0'.repeat(64)}` as HexString
 
-/**
- * Describes how the catalog's current definition of an entry differs from the one it was whitelisted
- * against, or null when they agree.
- *
- * `workflowId` is the catalog's hash of the definition *before* a pool's configurable values are
- * pinned in, so it identifies the definition rather than the leaf. If it has moved, the script the
- * catalog would build today is not the script the policy's root was built from.
- */
-function pinnedArtifactDrift(entry: WorkflowPolicyEntry, workflow: MarketplaceWorkflow): string | null {
-  if (entry.workflowId && workflow.workflowId && entry.workflowId.toLowerCase() !== workflow.workflowId.toLowerCase()) {
-    return (
-      `Workflow "${entry.workflowRef}" changed in the catalog since it was whitelisted ` +
-      `(pinned workflowId ${entry.workflowId}, catalog has ${workflow.workflowId}).`
-    )
-  }
-
-  if (entry.version != null && workflow.version != null && entry.version !== workflow.version) {
-    return (
-      `Workflow "${entry.workflowRef}" is pinned to catalog version ${entry.version} but the ` +
-      `catalog now serves version ${workflow.version}.`
-    )
-  }
-
-  return null
-}
-
-function assertPinnedArtifact(entry: WorkflowPolicyEntry, workflow: MarketplaceWorkflow): void {
-  const drift = pinnedArtifactDrift(entry, workflow)
-  if (drift) {
-    throw new Error(`${drift} Re-pin it explicitly with an update before changing this policy.`)
-  }
+function repinRequired(drift: string): Error {
+  return new Error(`${drift} Re-pin it explicitly with an update before changing this policy.`)
 }
 
 export class Pool extends Entity {
@@ -679,6 +666,36 @@ export class Pool extends Entity {
     })
   }
 
+  async #pinnedDefinitionDrift(entry: WorkflowPolicyEntry, workflow: MarketplaceWorkflow): Promise<string | null> {
+    const pinnedCid = entry.catalogCid
+    if (!pinnedCid || pinnedCid === this._root.workflowMarketplaceCid()) return null
+    let pinnedCatalog: MarketplaceWorkflow[]
+    try {
+      pinnedCatalog = await firstValueFrom(this._root.workflowMarketplace(pinnedCid))
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      return (
+        `Workflow "${entry.workflowRef}": the catalog it was whitelisted from (${pinnedCid}) could not be read, ` +
+        `so its definition cannot be compared with the current one. ${reason}`
+      )
+    }
+    const pinned = pinnedCatalog.find((candidate) => candidate.workflowRef === entry.workflowRef)
+    if (!pinned) {
+      return `Workflow "${entry.workflowRef}" is not in the catalog it was whitelisted from (${pinnedCid}).`
+    }
+    if (workflowDefinitionHash(pinned) !== workflowDefinitionHash(workflow)) {
+      return (
+        `Workflow "${entry.workflowRef}" changed in the catalog since it was whitelisted: its actions, targets ` +
+        `or variables differ from catalog ${pinnedCid}, even where the workflowId is the same.`
+      )
+    }
+    return null
+  }
+
+  async #catalogDrift(entry: WorkflowPolicyEntry, workflow: MarketplaceWorkflow): Promise<string | null> {
+    return pinnedArtifactDrift(entry, workflow) ?? (await this.#pinnedDefinitionDrift(entry, workflow))
+  }
+
   /**
    * Resolve a strategist's whitelisted workflows (pool policy metadata joined with the
    * marketplace catalog), grouped per chain. Chain is derived from each workflow's catalog
@@ -716,8 +733,8 @@ export class Pool extends Entity {
       if (!workflow) continue
       // The proof tree this builds has to be the whitelisted one, or a generated proof simply
       // won't verify against the on-chain root — better to say why than to fail at execution.
-      const drift = options?.collectDrift ? pinnedArtifactDrift(entry, workflow) : null
-      if (!options?.collectDrift) assertPinnedArtifact(entry, workflow)
+      const drift = await this.#catalogDrift(entry, workflow)
+      if (drift && !options?.collectDrift) throw repinRequired(drift)
       let centrifugeId = idCache.get(workflow.chainId)
       if (centrifugeId == null) {
         centrifugeId = await firstValueFrom(this._root.id(workflow.chainId))
@@ -754,11 +771,11 @@ export class Pool extends Entity {
    * Leaves come from recompiling each entry when that is possible. When it isn't — the catalog no
    * longer carries a ref, or `$onchainPM` cannot be resolved because a chain's deployment record has
    * no factory address, which is the case on Ethereum mainnet today — recorded `scriptHash` values
-   * are used instead, and `leafSource` says so. That is safe *here* and nowhere else: a recorded
-   * leaf either reproduces the on-chain root or it does not, and the root is the authority. Root
-   * *construction* for signing never uses them (see `computeWorkflowGroupScriptHashes` via
-   * `OnchainPM.updatePolicy`), because there a metadata-supplied leaf would become an authorization —
-   * the defect #526 removed.
+   * are used instead, and `leafSource` says so. That is safe only where the on-chain root is the
+   * authority: a recorded leaf either reproduces it or it does not. A policy edit re-signs recorded
+   * leaves only after the whole set reproduced the root; a leaf it adds, and every leaf of
+   * {@link Pool.resetPolicyRootToMetadata}, is compiled, because a metadata-supplied leaf there would
+   * become an authorization.
    *
    * Deliberately a one-shot `Promise` rather than a `this._query()` observable: the answer is a
    * point-in-time audit of what a chain enforces *right now*, and a cached or replayed verdict is
@@ -821,13 +838,7 @@ export class Pool extends Entity {
         continue
       }
 
-      const client = await firstValueFrom(this._root.getClient(group.centrifugeId))
-      const { contractAbis: ABI } = await firstValueFrom(
-        this._root.protocolContext({ poolId: this.id, centrifugeId: group.centrifugeId })
-      )
-      const onchainRoot = (await getContract({ address: onchainPM, abi: ABI.OnchainPM, client }).read.policy([
-        strategist,
-      ])) as HexString
+      const onchainRoot = await readPolicyRoot(this, group.centrifugeId, onchainPM, strategist)
 
       let leaves: HexString[] | null = null
       let leafSource: 'recomputed' | 'recomputed-with-recorded-context' | 'recorded' | null = null
@@ -1003,9 +1014,14 @@ export class Pool extends Entity {
   }
 
   /**
-   * Whitelist a workflow for a strategist. Reads the current policy from the pool metadata,
-   * appends (or replaces) the entry, and updates both the metadata and the OnchainPM Merkle
-   * root for the workflow's chain in one transaction. Awaiting the result submits it.
+   * Whitelist a workflow for a strategist, or re-pin one already whitelisted to the current catalog. Updates the pool
+   * metadata and the OnchainPM Merkle root for the workflow's chain in one transaction. Awaiting the result submits it.
+   *
+   * The entry records the artifact it was approved against: `workflowId`, `version`, `catalogCid`, `scId`,
+   * `centrifugeId`, `scriptHash` and the `poolContext` the leaf was compiled with.
+   *
+   * @throws Error before anything is signed when the leaves the metadata records for the strategist on that chain do
+   * not give the root the chain enforces (see {@link Pool.verifyWorkflowPolicy}, {@link Pool.previewPolicyRootReset}).
    */
   async addToPolicy(input: {
     strategist: HexString
@@ -1014,49 +1030,349 @@ export class Pool extends Entity {
     excludedActions?: number[]
     scId?: HexString
   }) {
-    return this._applyPolicyChange(input.strategist, input.scId, input.workflowRef, (entries) => [
-      ...entries.filter((entry) => entry.workflowRef !== input.workflowRef),
-      {
-        workflowRef: input.workflowRef,
-        configurableValues: input.configurableValues ?? {},
-        excludedActions: input.excludedActions,
+    return this._applyPolicyChange({
+      strategist: input.strategist,
+      workflowRef: input.workflowRef,
+      scId: input.scId,
+      add: { configurableValues: input.configurableValues ?? {}, excludedActions: input.excludedActions },
+    })
+  }
+
+  /**
+   * Remove a whitelisted workflow from a strategist's policy (metadata + on-chain root). An entry whose workflow left
+   * the catalog is removed by its recorded `scriptHash` and `centrifugeId`.
+   *
+   * @throws Error before anything is signed when the recorded leaves do not give the root the chain enforces, as
+   * {@link Pool.addToPolicy} does, or when the entry left the catalog and records no `centrifugeId`.
+   */
+  async removeFromPolicy(input: { strategist: HexString; workflowRef: string; scId?: HexString }) {
+    return this._applyPolicyChange(input)
+  }
+
+  /**
+   * @internal Shared add/remove flow. Builds the leaves the chain should enforce once, refuses unless they give the
+   * on-chain root, applies the edit to those leaves and signs exactly them.
+   */
+  private async _applyPolicyChange(change: {
+    strategist: HexString
+    workflowRef: string
+    scId?: HexString
+    add?: { configurableValues: Record<string, HexString>; excludedActions?: number[] }
+  }) {
+    const { strategist, workflowRef, add } = change
+    const metadata = await firstValueFrom(this.metadata())
+    const catalog = await firstValueFrom(this._root.workflowMarketplace())
+    const { policies, group } = this.#strategistPolicy(metadata, strategist, { create: true })
+    const policyUpdatedAt = group.updatedAt
+    const resolved = await resolvePolicyEntries(this._root, group.workflows, catalog)
+    const edited = resolved.find((item) => item.entry.workflowRef === workflowRef)
+    const current = catalog.find((workflow) => workflow.workflowRef === workflowRef)
+
+    // An add compiles from the current catalog, so it lands on that chain; a removal on the entry's own.
+    let centrifugeId: number | null
+    if (add || !edited) {
+      if (!current) throw new Error(`Workflow "${workflowRef}" is not in the marketplace catalog`)
+      centrifugeId = await firstValueFrom(this._root.id(current.chainId))
+      if (edited?.centrifugeId != null && edited.centrifugeId !== centrifugeId) {
+        throw new Error(
+          `Workflow "${workflowRef}" is whitelisted on centrifugeId ${edited.centrifugeId} but the catalog now ` +
+            `places it on ${centrifugeId}. Remove it before adding it again.`
+        )
+      }
+    } else {
+      centrifugeId = edited.centrifugeId
+    }
+    if (centrifugeId == null) {
+      throw new Error(
+        `Workflow "${workflowRef}" is not in the marketplace catalog and records no centrifugeId, so neither its chain ` +
+          `nor its leaf can be known. pool.resetPolicyRootToMetadata drops it from the policy of the chain it resets.`
+      )
+    }
+    const chainId = (edited?.workflow ?? current)?.chainId
+    const { onchainPM, context } = await this.#policyChain(
+      strategist,
+      centrifugeId,
+      chainId != null ? `chain ${chainId}` : `centrifugeId ${centrifugeId}`,
+      change.scId
+    )
+    if (!add && !edited) throw new Error(`Workflow "${workflowRef}" is not whitelisted for strategist ${strategist}`)
+
+    const before = await enforcedLeaves(
+      context,
+      resolved.filter((item) => item.centrifugeId === centrifugeId)
+    )
+    const onchainRoot = await assertRootReproduces({
+      pool: this,
+      centrifugeId,
+      onchainPM: onchainPM.address,
+      strategist,
+      leaves: before,
+      policyUpdatedAt,
+    })
+
+    const after = before.filter((leaf) => leaf.entry.workflowRef !== workflowRef)
+    group.workflows = group.workflows.filter((entry) => entry.workflowRef !== workflowRef)
+    if (add) {
+      const { scriptHash, poolContext } = await compileLeaf(context, { ...add, scId: context.scId }, current!)
+      const entry: WorkflowPolicyEntry = {
+        workflowRef,
+        configurableValues: add.configurableValues,
+        excludedActions: add.excludedActions,
         addedAt: new Date().toISOString(),
-      },
+        workflowId: current!.workflowId,
+        version: current!.version,
+        catalogCid: this._root.workflowMarketplaceCid(),
+        scId: context.scId,
+        centrifugeId,
+        scriptHash,
+        poolContext,
+      }
+      group.workflows.push(entry)
+      after.push({ entry, scriptHash })
+    }
+    group.updatedAt = new Date().toISOString()
+    const newMetadata = { ...(metadata ?? {}), workflowPolicies: policies } as PoolMetadata
+
+    const scriptHashes = knownHashes(after)
+    // Removing an entry the root never held changes no leaf, so only the metadata is written.
+    const root = await computePolicyRoot(scriptHashes)
+    if (root.toLowerCase() === onchainRoot.toLowerCase()) return this.updateMetadata(newMetadata)
+    return this._root.batchTransactions('Update workflow policy', [
+      this.updateMetadata(newMetadata),
+      onchainPM.updatePolicy({ scId: context.scId, strategist, scriptHashes }),
     ])
   }
 
-  /** Remove a whitelisted workflow from a strategist's policy (metadata + on-chain root). */
-  async removeFromPolicy(input: { strategist: HexString; workflowRef: string; scId?: HexString }) {
-    return this._applyPolicyChange(input.strategist, input.scId, input.workflowRef, (entries) =>
-      entries.filter((entry) => entry.workflowRef !== input.workflowRef)
-    )
-  }
-
-  /** @internal Shared add/remove flow: mutate the strategist's entries, then update metadata + root. */
-  private async _applyPolicyChange(
-    strategist: HexString,
-    scIdInput: HexString | undefined,
-    affectedWorkflowRef: string,
-    mutate: (entries: WorkflowPolicyEntry[]) => WorkflowPolicyEntry[]
-  ) {
+  /**
+   * Refuse unless a strategist's policy entries on one chain give the root that chain's OnchainPM enforces now. Call it
+   * before building any policy write that re-signs existing entries outside {@link Pool.addToPolicy} and
+   * {@link Pool.removeFromPolicy}, which run it themselves.
+   *
+   * Each entry gives its recorded `scriptHash`, else the leaf compiled from the catalog it was whitelisted from
+   * (`catalogCid`; the current catalog by name, with the `workflowId`/`version` check, for an entry without one). No
+   * entries and a zero root agree.
+   *
+   * @param input.entries - The entries the write treats as this chain's current ones, before the write changes
+   * anything. All of them are checked as entries of `centrifugeId`; one that records another `centrifugeId` is refused.
+   * Omitted, the strategist's entries in the pool metadata that resolve to `centrifugeId` are checked.
+   * @param input.scId - The share class an entry that records none is compiled under. Defaults as in
+   * {@link Pool.addToPolicy}.
+   * @returns The on-chain root and the leaf each entry gave. An entry that gave no leaf is not listed.
+   * @throws `PolicyRootMismatchError` when the leaves do not give the on-chain root. Nothing is signed either
+   * way.
+   */
+  async assertPolicyRootReproduces(input: {
+    strategist: HexString
+    centrifugeId: number
+    entries?: WorkflowPolicyEntry[]
+    scId?: HexString
+  }): Promise<{ onchainRoot: HexString; leaves: WorkflowPolicyLeaf[] }> {
+    const { strategist, centrifugeId, entries } = input
+    const elsewhere = entries?.find((entry) => entry.centrifugeId != null && entry.centrifugeId !== centrifugeId)
+    if (elsewhere) {
+      throw new Error(
+        `Workflow "${elsewhere.workflowRef}" records centrifugeId ${elsewhere.centrifugeId}, not ${centrifugeId}. ` +
+          `Pass only the entries of the chain being checked.`
+      )
+    }
     const metadata = await firstValueFrom(this.metadata())
     const catalog = await firstValueFrom(this._root.workflowMarketplace())
-    const byRef = new Map<string, MarketplaceWorkflow>(catalog.map((w) => [w.workflowRef, w]))
+    const { group } = this.#strategistPolicy(metadata, strategist, { create: true })
+    const { onchainPM, context } = await this.#policyChain(
+      strategist,
+      centrifugeId,
+      `centrifugeId ${centrifugeId}`,
+      input.scId
+    )
+    const resolved = await resolvePolicyEntries(this._root, entries ?? group.workflows, catalog)
+    const onChain = entries ? resolved : resolved.filter((item) => item.centrifugeId === centrifugeId)
+    const leaves = await enforcedLeaves(context, onChain)
+    const onchainRoot = await assertRootReproduces({
+      pool: this,
+      centrifugeId,
+      onchainPM: onchainPM.address,
+      strategist,
+      leaves,
+      policyUpdatedAt: group.updatedAt,
+    })
+    return {
+      onchainRoot,
+      leaves: leaves.flatMap((leaf) =>
+        leaf.scriptHash ? [{ workflowRef: leaf.entry.workflowRef, scriptHash: leaf.scriptHash }] : []
+      ),
+    }
+  }
 
-    const affected = byRef.get(affectedWorkflowRef)
-    if (!affected) throw new Error(`Workflow "${affectedWorkflowRef}" is not in the marketplace catalog`)
+  /**
+   * What {@link Pool.resetPolicyRootToMetadata} would sign for a strategist on one chain, against the root the chain
+   * enforces: the new root and its leaves, the leaves it adds and removes, and the entries it drops from the metadata.
+   *
+   * The repair for a strategist whose policy edits are refused because the recorded leaves do not give the on-chain
+   * root. Each entry of the chain is compiled from the definition it was whitelisted from (its `catalogCid`, or the
+   * current catalog for an unpinned entry) with freshly resolved addresses, never from a recorded `scriptHash`. An entry
+   * whose workflow is not in the catalog it was whitelisted from, or whose definition drifted, is dropped. Entries of
+   * other chains stay as they are, and entries whose chain is unknown stay in the metadata, listed in `untouched`.
+   *
+   * A one-shot read: call it right before the reset and pass its `root` on. Right after a policy edit the chain may
+   * still hold the old root while the update crosses from the hub (see `PolicyRootMismatchError`); wait for it
+   * to land before resetting.
+   *
+   * @throws Error when a catalog an entry of this chain was whitelisted from cannot be read, or an entry's leaf fails
+   * to compile: both may pass, so neither drops the entry.
+   */
+  async previewPolicyRootReset(input: {
+    strategist: HexString
+    centrifugeId: number
+    scId?: HexString
+  }): Promise<WorkflowPolicyResetPreview> {
+    return (await this.#planPolicyRootReset(input)).preview
+  }
 
-    const centrifugeId = await firstValueFrom(this._root.id(affected.chainId))
-    const networks = await firstValueFrom(this.activeNetworks())
-    const network = networks.find((n) => n.centrifugeId === centrifugeId)
-    if (!network) throw new Error(`Pool has no active network for chain ${affected.chainId}`)
-    const onchainPM = await firstValueFrom(network.onchainPM())
-    if (!onchainPM) throw new Error('OnchainPM is not deployed on this network')
-    const scId = await resolveWorkflowShareClassId(network, scIdInput)
+  /**
+   * Set a strategist's root on one chain to what the pool metadata lists, as {@link Pool.previewPolicyRootReset}
+   * shows it, and rewrite each kept entry's pin (`catalogCid`, `workflowId`, `version`, `scId`, `centrifugeId`,
+   * `scriptHash`, `poolContext`) to the leaf signed. Entries the preview drops leave the metadata; every other entry
+   * stays as it is.
+   *
+   * @param input.expectedRoot - The `root` of the preview the operator approved.
+   * @throws Error before anything is signed when the metadata or catalog now gives another root than `expectedRoot`,
+   * or for the reasons {@link Pool.previewPolicyRootReset} throws.
+   */
+  async resetPolicyRootToMetadata(input: {
+    strategist: HexString
+    centrifugeId: number
+    expectedRoot: HexString
+    scId?: HexString
+  }) {
+    const plan = await this.#planPolicyRootReset(input)
+    if (plan.preview.root.toLowerCase() !== input.expectedRoot.toLowerCase()) {
+      throw new Error(
+        `The metadata now gives root ${plan.preview.root} for strategist ${input.strategist} on centrifugeId ` +
+          `${input.centrifugeId}, not the previewed ${input.expectedRoot}. Preview the reset again.`
+      )
+    }
+    return this._root.batchTransactions('Reset workflow policy root', [
+      this.updateMetadata(plan.metadata),
+      plan.onchainPM.updatePolicy({
+        scId: plan.scId,
+        strategist: input.strategist,
+        scriptHashes: plan.preview.leaves.map((leaf) => leaf.scriptHash),
+      }),
+    ])
+  }
 
+  async #planPolicyRootReset(input: { strategist: HexString; centrifugeId: number; scId?: HexString }) {
+    const { strategist, centrifugeId } = input
+    const metadata = await firstValueFrom(this.metadata())
+    const catalog = await firstValueFrom(this._root.workflowMarketplace())
+    const { policies, group } = this.#strategistPolicy(metadata, strategist, { create: false })
+    const { onchainPM, context } = await this.#policyChain(
+      strategist,
+      centrifugeId,
+      `centrifugeId ${centrifugeId}`,
+      input.scId
+    )
+    const resolved = await resolvePolicyEntries(this._root, group.workflows, catalog)
+
+    const recorded = (
+      await enforcedLeaves(
+        context,
+        resolved.filter((item) => item.centrifugeId === centrifugeId)
+      )
+    ).flatMap((leaf) => (leaf.scriptHash ? [{ workflowRef: leaf.entry.workflowRef, scriptHash: leaf.scriptHash }] : []))
+    const recordedRoot = await computePolicyRoot(recorded.map((leaf) => leaf.scriptHash))
+    const onchainRoot = await readPolicyRoot(this, centrifugeId, onchainPM.address, strategist)
+
+    const catalogCid = this._root.workflowMarketplaceCid()
+    const leaves: WorkflowPolicyLeaf[] = []
+    const dropped: { workflowRef: string; reason: string }[] = []
+    const untouched: { workflowRef: string; reason: string }[] = []
+    const errors: string[] = []
+    const rewritten = new Map<WorkflowPolicyEntry, WorkflowPolicyEntry | null>()
+    for (const { entry, workflow, reason, readError, centrifugeId: entryChain } of resolved) {
+      if (entryChain != null && entryChain !== centrifugeId) continue
+      // An unreadable catalog says nothing about whether the workflow left it, and with no recorded chain the entry
+      // may belong to this one.
+      if (readError) {
+        errors.push(readError)
+        continue
+      }
+      if (entryChain == null) {
+        untouched.push({
+          workflowRef: entry.workflowRef,
+          reason: `${reason ? `${reason} ` : ''}It records no centrifugeId, so its chain is unknown.`,
+        })
+        continue
+      }
+      if (!workflow) {
+        dropped.push({
+          workflowRef: entry.workflowRef,
+          reason: reason ?? `Workflow "${entry.workflowRef}" is unknown.`,
+        })
+        rewritten.set(entry, null)
+        continue
+      }
+      try {
+        const { scriptHash, poolContext } = await compileLeaf(context, entry, workflow)
+        leaves.push({ workflowRef: entry.workflowRef, scriptHash })
+        rewritten.set(entry, {
+          ...entry,
+          catalogCid: entry.catalogCid ?? catalogCid,
+          workflowId: workflow.workflowId,
+          version: workflow.version,
+          scId: entry.scId ?? context.scId,
+          centrifugeId,
+          scriptHash,
+          poolContext,
+        })
+      } catch (error) {
+        errors.push(`Workflow "${entry.workflowRef}" could not be compiled: ${(error as Error).message}`)
+      }
+    }
+    if (errors.length > 0) {
+      throw new Error(
+        [
+          `The reset of strategist ${strategist}'s policy root on centrifugeId ${centrifugeId} cannot be planned, and ` +
+            `nothing was signed or dropped.`,
+          ...errors,
+          `Retry once the catalog can be read and every entry compiles.`,
+        ].join(' ')
+      )
+    }
+    group.workflows = group.workflows.flatMap((entry) => {
+      if (!rewritten.has(entry)) return [entry]
+      const next = rewritten.get(entry)
+      return next ? [next] : []
+    })
+    group.updatedAt = new Date().toISOString()
+
+    const root = await computePolicyRoot(leaves.map((leaf) => leaf.scriptHash))
+    const preview: WorkflowPolicyResetPreview = {
+      centrifugeId,
+      onchainPM: onchainPM.address,
+      onchainRoot,
+      recordedRoot,
+      recordedMatchesOnchain: recordedRoot.toLowerCase() === onchainRoot.toLowerCase(),
+      root,
+      leaves,
+      ...leafDiff(recorded, leaves),
+      dropped,
+      untouched,
+    }
+    return {
+      preview,
+      metadata: { ...(metadata ?? {}), workflowPolicies: policies } as PoolMetadata,
+      onchainPM,
+      scId: context.scId,
+    }
+  }
+
+  /** A copy of the pool's workflow policies, with the strategist's group in it to edit. */
+  #strategistPolicy(metadata: PoolMetadata | null | undefined, strategist: HexString, options: { create: boolean }) {
     const policies = (metadata?.workflowPolicies ?? []).map((policy) => ({ ...policy }))
     let group = policies.find((policy) => policy.strategistAddress.toLowerCase() === strategist.toLowerCase())
     if (!group) {
+      if (!options.create) throw new Error(`Strategist ${strategist} has no workflow policy in the pool metadata`)
       group = {
         id: crypto.randomUUID(),
         strategistAddress: strategist,
@@ -1065,39 +1381,24 @@ export class Pool extends Entity {
       }
       policies.push(group)
     }
-    group.workflows = mutate(group.workflows)
-    group.updatedAt = new Date().toISOString()
+    return { policies, group }
+  }
 
-    const newMetadata = { ...(metadata ?? {}), workflowPolicies: policies } as PoolMetadata
-
-    // Rebuild the affected chain's full policy (catalog-joined) for the new Merkle root.
-    const idCache = new Map<number, number>([[affected.chainId, centrifugeId]])
-    const chainPolicy: PolicyEntryInput[] = []
-    for (const entry of group.workflows) {
-      const workflow = byRef.get(entry.workflowRef)
-      if (!workflow) continue
-      // Every *other* entry has to still be the artifact it was approved as: this root re-signs
-      // them all, and only `affectedWorkflowRef` is the one the operator is deliberately changing.
-      if (entry.workflowRef !== affectedWorkflowRef) assertPinnedArtifact(entry, workflow)
-      let cid = idCache.get(workflow.chainId)
-      if (cid == null) {
-        cid = await firstValueFrom(this._root.id(workflow.chainId))
-        idCache.set(workflow.chainId, cid)
-      }
-      if (cid !== centrifugeId) continue
-      chainPolicy.push({
-        workflow,
-        configurableValues: (entry.configurableValues ?? {}) as Record<string, HexString>,
-        excludedActions: entry.excludedActions ?? [],
-        // The entry's own share class, so this rebuild re-hashes nothing it wasn't asked to change.
-        scId: entry.scId,
-      })
+  /** The network, OnchainPM and compile context of a strategist's policy on one chain. */
+  async #policyChain(strategist: HexString, centrifugeId: number, chainLabel: string, scIdInput?: HexString) {
+    const networks = await firstValueFrom(this.activeNetworks())
+    const network = networks.find((n) => n.centrifugeId === centrifugeId)
+    if (!network) throw new Error(`Pool has no active network for ${chainLabel}`)
+    const onchainPM = await firstValueFrom(network.onchainPM())
+    if (!onchainPM) throw new Error('OnchainPM is not deployed on this network')
+    const context: LeafContext = {
+      centrifuge: this._root,
+      network,
+      strategist,
+      scId: await resolveWorkflowShareClassId(network, scIdInput),
+      poolEscrowAddress: await firstValueFrom(this._escrow(centrifugeId)),
     }
-
-    return this._root.batchTransactions('Update workflow policy', [
-      this.updateMetadata(newMetadata),
-      onchainPM.updatePolicy({ scId, strategist, policy: chainPolicy }),
-    ])
+    return { network, onchainPM, context }
   }
 
   /**
@@ -2000,7 +2301,9 @@ export class Pool extends Entity {
    * @param datas - The calldata of each hub call to authorize, at least one, none twice: whole-byte hex that starts
    * with a function selector and is not a multicall wrapper.
    * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies.
-   * @throws Error when `datas` is empty, an entry is not the calldata of one hub call, or an entry repeats.
+   * @throws Error when `datas` is empty, an entry is not the calldata of one hub call, or an entry repeats, and, after the
+   * pool's version is read, when an entry is a `setPolicy` for a nonzero address that {@link Pool.installHubPolicy}
+   * would refuse. A `setPolicy` for the zero address removes the policy and passes.
    */
   initiateAuthorizations(datas: HexString[]) {
     const self = this
@@ -2011,6 +2314,8 @@ export class Pool extends Entity {
       }
       datas.forEach((data) => assertAuthorizationCalldata(data, 'Pool.initiateAuthorizations'))
       assertDistinctCalldata(datas, 'Pool.initiateAuthorizations')
+      const calls = datas.flatMap((data) => peekHubCall(data) ?? [])
+      await assertGroupInstalls('Pool.initiateAuthorizations', self, hubCtx, ctx.publicClient, calls)
 
       yield* wrapTransaction('Schedule authorizations', ctx, {
         contract: hubCtx.hub,
@@ -2050,15 +2355,19 @@ export class Pool extends Entity {
    * @throws Error before anything is read when the status is not an `OutOfPolicy` status with its calls and batch, a
    * call of it is not a call of the v3.3 Hub for this pool that an SDK entity builds, a call's `deferred` is not what
    * the rules give for the batch, a call is `forbidden`, `pending`, `expired` or `undetermined`, no call needs an
-   * authorization, a ready `setAdapters` (the Hub refuses it inside a batch), a ready deployment leg bound for a
-   * network whose `notifyPool` the batch leaves to the execution, or the same calldata would be scheduled twice.
-   * @throws Error after the pool's version is read when the messages of a call cannot be derived.
+   * authorization, a ready `setAdapters` (the Hub refuses it inside a batch), a ready `setPolicy` next to a call to
+   * schedule (it would orphan the authorizations the transaction schedules), a ready deployment leg bound for a network
+   * whose `notifyPool` the batch leaves to the execution, or the same calldata would be scheduled twice.
+   * @throws Error after the pool's version is read when a `setPolicy` call names a nonzero address that
+   * {@link Pool.installHubPolicy} would refuse (the zero address removes the policy and passes), and when the messages
+   * of a call cannot be derived.
    */
   scheduleOutOfPolicy(status: OperationOutOfPolicyStatus) {
     const self = this
     return this._transact(async function* (ctx) {
       const entries = parseSchedule(self, status)
       const hubCtx = await self.#hubPolicyContext('Pool.scheduleOutOfPolicy')
+      await assertGroupInstalls('Pool.scheduleOutOfPolicy', self, hubCtx, ctx.publicClient, entries)
       const plan = planSchedule(self, hubCtx, entries)
 
       yield* wrapTransaction('Schedule out-of-policy action', ctx, {
@@ -2073,8 +2382,8 @@ export class Pool extends Entity {
   /**
    * Execute a matured group of hub calls that {@link Pool.scheduleOutOfPolicy} or {@link Pool.initiateAuthorizations}
    * scheduled: the scheduled calldata goes to the Hub unchanged, in one transaction (a `Hub.multicall` when it has
-   * several calls), and the cross-chain fees of what the calls send are paid with it. The signer must be a pool
-   * manager.
+   * several calls, a `setPolicy` call moved last), and the cross-chain fees of what the calls send are paid with it.
+   * The signer must be a pool manager.
    *
    * Pass the `data` of the items of one group, which share a `txHash`, in the order {@link Pool.authorizations} lists
    * them. Every item must be ready on the chain when it is sent; for a scheduled call that means `matured`. One that
@@ -2082,8 +2391,10 @@ export class Pool extends Entity {
    * depends on are rebuilt against the chain as it is now and refunded to the signer: a `notifySharePrice` per notified
    * network after each `updateSharePrice`, a `notifyPool` where the group deploys to a network the pool is not on, and a
    * `notifyAssetPrice` before each `updateVault` that deploys a vault, none of them when the group holds that call
-   * itself. A `setAdapters` call is sent first, in a transaction of its own. The rules, the refusals and the fee are in
-   * `docs/sdk/hub-policies.md`, "Executing a group".
+   * itself. A `setAdapters` call is sent first, in a transaction of its own. A `setPolicy` call is moved last in the
+   * multicall, since the install orphans the authorization of any call after it, and its address is checked as
+   * {@link Pool.installHubPolicy} checks it, the zero address excepted. The rules, the refusals and the fee are in `docs/sdk/hub-policies.md`,
+   * "Executing a group".
    *
    * It does not send the investors' claim notifications that follow an issue or a revoke: they are no Hub call and
    * cannot share this transaction. When {@link Pool.hasClaimsAfterExecution} says the group has claims, call
@@ -2094,9 +2405,12 @@ export class Pool extends Entity {
    * builds are refused.
    * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies.
    * @throws Error before anything is read when `datas` is empty, an entry repeats, an entry is not a call of the v3.3
-   * Hub for this pool that an SDK entity builds, it carries a local value or extra gas the SDK cannot send, or the group
-   * has a `setAdapters` call and is built or batched: it is several transactions. A group without one builds as a
-   * single transaction.
+   * Hub for this pool that an SDK entity builds, it carries a local value or extra gas the SDK cannot send, the group
+   * holds more than one `setPolicy` call, or the group has a `setAdapters` call and is built or batched: it is several
+   * transactions. A group without one builds as a single transaction.
+   * @throws Error after the pool's version is read, before anything is signed, when a `setPolicy` call names a nonzero
+   * address that {@link Pool.installHubPolicy} would refuse. A `setPolicy` for the zero address removes the policy and
+   * passes.
    * @throws Error after the pool's version is read when the messages of a call cannot be derived, and when a call sends
    * a message to a chain whose cross-chain messaging is disabled.
    */
@@ -2107,6 +2421,7 @@ export class Pool extends Entity {
       const parsed = parseGroup(self, datas)
       if (parsed.some(isSetAdapters)) assertNotBatching(title, ctx)
       const hubCtx = await self.#hubPolicyContext('Pool.executeAuthorizations')
+      await assertGroupInstalls('Pool.executeAuthorizations', self, hubCtx, ctx.publicClient, parsed)
       const group = describeGroup(self, hubCtx, parsed)
       const plan = await planGroup(self._root, self, hubCtx, ctx.signingAddress, group)
       const calls = plan.calls.map(({ data }) => data)
@@ -2244,6 +2559,136 @@ export class Pool extends Entity {
   }
 
   /**
+   * What a hub policy for this pool is built from, read from its hub chain at the time of the call: the request manager
+   * and bridging hook the hub registry holds for the pool, the chain's NAV manager, price manager and oracle valuation
+   * (the zero address where it lists none), whether the pool's NAV hook is the price manager, the price every share class
+   * last committed, and the policy installed now (`Hub.policy`, the zero address for none). No value comes from the
+   * indexer, which only resolves the pool's protocol version. Pass these into the {@link HubPolicyConfig} of
+   * {@link Pool.previewHubPolicy} and {@link Pool.deployHubPolicy}.
+   *
+   * The read is not cached: call it again for a fresh answer.
+   *
+   * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies, before the
+   * hub chain is read.
+   */
+  hubPolicyDependencies(): Query<HubPolicyDependencies> {
+    return this._query(null, () =>
+      defer(async () => {
+        const hubCtx = await this.#hubPolicyContext('Pool.hubPolicyDependencies')
+        return readHubPolicyDependencies(this, hubCtx, await this._root.getClient(this.centrifugeId))
+      })
+    )
+  }
+
+  /**
+   * The address the hub chain's `StdHubPolicyFactory` derives from `config`, and whether a policy is deployed there
+   * already. Refuses what {@link Pool.deployHubPolicy} refuses, so an address shown is one that can be deployed. The
+   * read is not cached: call it again after a deployment.
+   *
+   * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies, before the
+   * hub chain is read.
+   * @throws StdHubPolicyFactoryMissingError where the address book lists no factory.
+   * @throws Error when the config is refused (`docs/sdk/hub-policies.md`, "Deploying and installing a policy").
+   */
+  previewHubPolicy(config: HubPolicyConfig): Query<HubPolicyPreview> {
+    return this._query(null, () =>
+      defer(async () => {
+        const hubCtx = await this.#hubPolicyContext('Pool.previewHubPolicy')
+        const client = await this._root.getClient(this.centrifugeId)
+        const factory = await assertDeployable('Pool.previewHubPolicy', this, hubCtx, client, config)
+        return previewHubPolicyAt(client, factory, config)
+      })
+    )
+  }
+
+  /**
+   * Deploy the policy of `config` through the hub chain's `StdHubPolicyFactory`, at the address
+   * {@link Pool.previewHubPolicy} gives. Permissionless: anyone may deploy, and the policy does nothing until a pool
+   * manager installs it with {@link Pool.installHubPolicy}. A policy already at that address is not deployed again:
+   * nothing is sent and the transaction ends in `{ type: 'DeployedHubPolicy', address, skipped: true }`. A deployment
+   * ends in the same status with `skipped: false`, once the receipt's `DeployHubPolicy` event names the address that was
+   * previewed. The call is the factory's, not the Hub's: no pool policy judges it and the migration gate does not see it.
+   *
+   * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies, before the
+   * hub chain is read.
+   * @throws StdHubPolicyFactoryMissingError where the address book lists no factory.
+   * @throws Error before anything is signed when the config is refused (`docs/sdk/hub-policies.md`, "Deploying and
+   * installing a policy") and when `centrifuge.buildOnly` is given a config already deployed, which has nothing to
+   * build; after the transaction when its receipt does not hold the event.
+   */
+  deployHubPolicy(config: HubPolicyConfig) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      const title = 'Deploy hub policy'
+      const hubCtx = await self.#hubPolicyContext('Pool.deployHubPolicy')
+      const stdHubPolicyFactory = await assertDeployable('Pool.deployHubPolicy', self, hubCtx, ctx.publicClient, config)
+      const { address, deployed } = await previewHubPolicyAt(ctx.publicClient, stdHubPolicyFactory, config)
+      if (deployed && ctx.isBuilding) {
+        throw new Error(`Pool.deployHubPolicy: the policy is already deployed at ${address}, nothing to build`)
+      }
+      if (deployed) {
+        yield { type: 'DeployedHubPolicy', address, skipped: true } as const
+        return
+      }
+
+      const result = yield* wrapTransaction(title, ctx, {
+        contract: stdHubPolicyFactory,
+        data: encodeNewHubPolicy(config),
+      })
+      // A build or a simulation sends nothing, so there is no receipt to read.
+      if (result?.type !== 'TransactionConfirmed') return
+      const policy = deployedPolicyOf(
+        'Pool.deployHubPolicy',
+        result.receipt.logs,
+        stdHubPolicyFactory,
+        address,
+        result.hash
+      )
+      yield { type: 'DeployedHubPolicy', address: policy, skipped: false } as const
+    }, this.centrifugeId)
+  }
+
+  /**
+   * Install the policy at `policy` on this pool's hub: `Hub.setPolicy`, judged by the pool's policy like any hub call.
+   * With none installed it is sent. Replacing a policy is delayed by the installed policy's `escalation`, so the
+   * transaction ends in `OutOfPolicy` with nothing signed: schedule it with {@link Pool.scheduleOutOfPolicy} and
+   * execute the group with {@link Pool.executeAuthorizations} once it matured. Every install orphans the pending
+   * authorizations, which is why the address installed now is refused.
+   *
+   * Refuses the zero address, which names no policy. To remove a policy, schedule a raw `setPolicy(poolId, 0)` with
+   * {@link Pool.initiateAuthorizations} or {@link Pool.scheduleOutOfPolicy} and send it with
+   * {@link Pool.executeAuthorizations}.
+   *
+   * Manager-only on chain, and without a `PoolAction`: in backend mode the connected wallet signs it, so a pool whose
+   * managers sign through the backend (a Fordefi vault) cannot install from a browser wallet. It names no cross-chain
+   * message, so the migration gate does not see it.
+   *
+   * Refused before anything is signed unless the address holds code, is not the policy installed now, and the policy's
+   * `hub()`, `hubRegistry()`, `multiAdapter()` and `shareClassManager()` are this pool's on its hub chain.
+   *
+   * @param policy - A policy deployed by the hub chain's factory, for instance the address {@link Pool.deployHubPolicy}
+   * ended with.
+   * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies, before the
+   * hub chain is read.
+   * @throws Error before anything is signed when `policy` is not an address or has a wrong checksum (lower and upper case
+   * pass, and the checksummed address is sent), is the zero address, has no code, is installed already, fails to answer
+   * any one of the four views, or was built for another deployment of the protocol.
+   */
+  installHubPolicy(policy: HexString) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      const hubCtx = await self.#hubPolicyContext('Pool.installHubPolicy')
+      const address = await assertInstallable('Pool.installHubPolicy', self, hubCtx, ctx.publicClient, policy)
+
+      yield* wrapTransaction('Install hub policy', ctx, {
+        contract: hubCtx.hub,
+        policy: { poolId: self.id },
+        data: encodeFunctionData({ abi: ABIS_V3_3.Hub, functionName: 'setPolicy', args: [self.id.raw, address] }),
+      })
+    }, this.centrifugeId)
+  }
+
+  /**
    * The policy installed on this pool's hub with the parameters its contract was deployed with, or `null` when the pool
    * runs protocol v3.2 or has no policy: no install, or the latest install is the zero address.
    *
@@ -2370,8 +2815,8 @@ export class Pool extends Entity {
    * The adapter addresses the registry lists for this pool's protocol version on a network, which is the hub's, so a
    * spoke between the hub's `Activated` and its own `Onboarded` answers its v3.3 adapters; the pool-scoped
    * counterpart of `centrifuge.adapters(centrifugeId)`, which answers the network's newest version. Use it to name
-   * adapters. `layerZeroAdapter` is in every deployment; the others are `undefined` where the registry lists none,
-   * which includes adapters a MultiAdapter holds but the registry does not ship (v3.2's Wormhole). For the
+   * adapters. Each is `undefined` where the registry lists none, which includes adapters a MultiAdapter holds but the
+   * registry does not ship (v3.2's Wormhole) and LayerZero on v3.3 ADI (cid 17). For the
    * addresses a route can use, read {@link Pool.globalAdapters} and {@link Pool.remoteGlobalAdapters}. Throws
    * `ProtocolVersionResolutionError` when the hub's version is not deployed there.
    *
@@ -2528,7 +2973,7 @@ export class Pool extends Entity {
           built.value,
           Object.keys(messages).length > 0 ? messages : undefined
         )
-        const { results } = await ctx.publicClient.simulateCalls({
+        const { results } = await simulateCalls(ctx.publicClient, {
           account: ctx.signingAddress,
           calls: [{ to: built.to, data: built.data, value }],
         })
@@ -2605,7 +3050,7 @@ export class Pool extends Entity {
       )
       const bundle = encodeMigrationBundle({ environment, poolId: self.id, entries })
       if (!ctx.isBatching && !ctx.isBuilding) {
-        const alone = await ctx.publicClient.simulateCalls({
+        const alone = await simulateCalls(ctx.publicClient, {
           account: ctx.signingAddress,
           calls: entries.map(({ to, data, value }) => ({ to, data, value })),
         })
@@ -2616,7 +3061,7 @@ export class Pool extends Entity {
             count: entries.length,
           })
         }
-        const { results } = await ctx.publicClient.simulateCalls({
+        const { results } = await simulateCalls(ctx.publicClient, {
           account: ctx.signingAddress,
           calls: [{ to: bundle.to, data: bundle.data, value: bundle.value }],
         })
@@ -2832,7 +3277,7 @@ export class Pool extends Entity {
               'migrationSettle: the message is no longer parked on this spoke (retried already, or cleared); read the settle report again'
             )
           }
-          const { results } = await ctx.publicClient.simulateCalls({
+          const { results } = await simulateCalls(ctx.publicClient, {
             account: ctx.signingAddress,
             calls: [{ to: ctx33.gateway, data }],
           })

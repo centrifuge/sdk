@@ -304,6 +304,42 @@ describe('MigrationPlanner', () => {
     expect(result.stops[0]!.reason).to.match(/its Arm is in flight or parked/)
   })
 
+  it('plans no freeze while an armed spoke outside the walk list still reads None', async () => {
+    const other = 3 as CentrifugeId
+    const { result } = await plan(
+      {
+        hubPhase: 'armed',
+        spokePhase: { [SPOKE]: 'armed', [other]: 'none' },
+        armed: { [SPOKE]: true, [other]: true },
+        installed: { '1->2': true, '2->1': true },
+        freezeGeneration: {},
+        frozenGeneration: {},
+        parks: {},
+      },
+      [SPOKE]
+    )
+    expect(labels(result.entries)).to.not.include('relayFreeze')
+    expect(result.stops[0]!.reason).to.match(/^armed spoke cid 3 reads None: its Arm is in flight or parked/)
+  })
+
+  it('attests no v3.2 spokes to the hub onboard only while nothing is armed', async () => {
+    const other = 3 as CentrifugeId
+    const { result } = await plan(
+      {
+        hubPhase: 'armed',
+        spokePhase: { [other]: 'offboarded' },
+        armed: { [other]: true },
+        installed: {},
+        freezeGeneration: {},
+        frozenGeneration: {},
+        parks: {},
+      },
+      []
+    )
+    expect(labels(result.entries)).to.deep.equal(['onboardHub'])
+    expect((result.entries[0]!.operation as any).args.input.noV32Spokes).to.equal(false)
+  })
+
   describe('the first offboard waits until every armed spoke is frozen', () => {
     const OTHER = 3 as CentrifugeId
     const twoSpokes = (over: Partial<World>): World => ({
@@ -386,6 +422,26 @@ describe('MigrationPlanner', () => {
       expect(labels(started.result.entries)).to.deep.equal(['relayOffboard'])
       const past = await plan(twoSpokes({ spokePhase: { [SPOKE]: 'frozen', [OTHER]: 'offboarded' } }), [SPOKE, OTHER])
       expect(offboardStop(past.result, SPOKE)).to.equal(undefined)
+    })
+
+    it('holds it while an armed spoke outside the walk list reads Armed at an older generation', async () => {
+      const { result } = await plan(
+        twoSpokes({
+          spokePhase: { [SPOKE]: 'frozen', [OTHER]: 'armed' },
+          frozenGeneration: { [SPOKE]: 1, [OTHER]: 0 },
+        }),
+        [SPOKE]
+      )
+      expect(labels(result.entries)).to.deep.equal([])
+      expect(offboardStop(result, SPOKE)!.reason).to.match(
+        /^spoke cid 3 reads Armed while the hub sent Freeze generation 1/
+      )
+    })
+
+    it('does not wait on an armed spoke outside the walk list that is already offboarded', async () => {
+      const { result } = await plan(twoSpokes({ spokePhase: { [SPOKE]: 'frozen', [OTHER]: 'offboarded' } }), [SPOKE])
+      expect(offboardStop(result, SPOKE)).to.equal(undefined)
+      expect(labels(result.entries)).to.deep.equal(['relayOffboard'])
     })
   })
 
@@ -741,6 +797,31 @@ describe('MigrationPlanner', () => {
       value: 1_000n,
     })
     expect(d.quoted).to.include(MessageTypeV3_3.RegisterAsset)
+  })
+
+  it('holds the hub onboard while a ramp accounting id registration toward an armed spoke failed its simulation', async () => {
+    const { result } = await plan({
+      hubPhase: 'armed',
+      spokePhase: { [SPOKE]: 'offboarded' },
+      armed: { [SPOKE]: true },
+      installed: { '1->2': true, '2->1': true },
+      freezeGeneration: { [SPOKE]: 1 },
+      frozenGeneration: { [SPOKE]: 1 },
+      parks: {},
+      rampIds: [7n],
+      simulate: (call) =>
+        call.label.startsWith('registerAsset')
+          ? { ok: false, revert: '0x' as HexString, gasUsed: 0n, batches: [], error: 'AssetNotFound' }
+          : okSim(),
+    })
+    expect(labels(result.entries)).to.not.include('onboardHub')
+    expect(result.stops.map((stop) => [stop.label, stop.centrifugeId])).to.deep.equal([
+      ['registerAsset (ramp accounting id, backend precondition)', SPOKE],
+    ])
+    expect(result.skips.find((skip) => skip.label === 'onboardHub')!.reason).to.match(
+      /^cid 2 stopped on an earlier step/
+    )
+    expect(result.complete).to.equal(false)
   })
 
   it('stops a spoke whose simulation could not run, with the reason, instead of failing the plan', async () => {
@@ -1167,13 +1248,19 @@ describe('migratedPlan', () => {
         .returns(
           (version === null ? unresolved : version instanceof Error ? throwError(() => version) : of(version)) as any
         )
-      sinon.stub(Pool.prototype, 'migrationSpokeCandidates').resolves({ spokes: [], hubRecordError: null })
+      const candidates = sinon
+        .stub(Pool.prototype, 'migrationSpokeCandidates')
+        .resolves({ spokes: [], hubRecordError: null })
       sinon.stub(centrifuge, 'protocolContext').returns(of({ hubRegistry: addr(0x33) }) as any)
       const readContract = sinon
         .stub()
         .callsFake(async ({ functionName }: { functionName: string }) => chainAnswer(functionName))
       sinon.stub(centrifuge, 'getClient').returns(of({ readContract }) as any)
-      return { run: () => deriveMigrationPlan(centrifuge, new Pool(centrifuge, poolId.toString())), readContract }
+      return {
+        run: () => deriveMigrationPlan(centrifuge, new Pool(centrifuge, poolId.toString())),
+        readContract,
+        candidates,
+      }
     }
 
     it('plans nothing on a v3.3 pool without reading the facade', async () => {
@@ -1261,6 +1348,25 @@ describe('migratedPlan', () => {
       const result = await run()
       expect(result.skips[0]!.reason).to.match(/no longer holds this pool/)
       expect(readContract.getCalls().map((call) => call.args[0].functionName)).to.deep.equal(['hubPhase'])
+    })
+
+    it('reads the spokes only the migration names, so an unreadable one stays in the plan', async () => {
+      const MIGRATION_ONLY = 6 as CentrifugeId
+      const recorded = { ...armed, spokes: [{ centrifugeId: MIGRATION_ONLY }] } as PoolMigration
+      const { run, candidates } = derive('3.2', recorded, (fn) => (fn === 'hubPhase' ? 0 : OPERATOR))
+      candidates.resetBehavior()
+      candidates.callsFake(async (ids: readonly CentrifugeId[] = []) => ({
+        spokes: ids.map((centrifugeId) => ({
+          centrifugeId,
+          activity: 'unreadable' as const,
+          reason: 'rpc down',
+          sources: ['migration' as const],
+        })),
+        hubRecordError: null,
+      }))
+      const result = await run()
+      expect(candidates.firstCall.args[0]).to.deep.equal([MIGRATION_ONLY])
+      expect(result.unreadableSpokes).to.deep.equal([{ centrifugeId: MIGRATION_ONLY, reason: 'rpc down' }])
     })
 
     it('fails the plan on a version read that failed for another reason', async () => {

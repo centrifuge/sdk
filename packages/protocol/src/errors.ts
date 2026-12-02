@@ -130,6 +130,25 @@ export class BuilderArgumentMismatchError extends Error {
 }
 
 /**
+ * A built call sends a cross-chain message to a remote chain its manifest
+ * names no message for. Priced at zero, the Hub reverts `NotEnoughGas` after
+ * the transaction is signed, so it is refused before it is finalized.
+ */
+export class MessageManifestMissingError extends Error {
+  constructor(
+    readonly protocolVersion: ProtocolVersion,
+    readonly destinations: readonly number[],
+  ) {
+    super(
+      `A protocol ${protocolVersion} call sends a message to centrifugeId ` +
+        `${destinations.join(", ")} but declares no message for it, so its ` +
+        "bridge fee would be zero",
+    );
+    this.name = "MessageManifestMissingError";
+  }
+}
+
+/**
  * A builder was asked to encode a call the resolved protocol version does not
  * have: the function was removed, replaced by another entry point, or has not
  * been ported yet. The typed refusal every v3.3 write must raise instead of

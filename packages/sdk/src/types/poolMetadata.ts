@@ -174,9 +174,10 @@ export interface WorkflowPolicyEntry {
    * definition and check that it is the leaf — which recomputation alone cannot do once an address
    * has moved, since a redeploy and tampering are indistinguishable from a differing hash.
    *
-   * Honoured only where the on-chain root is the authority (`Pool.verifyWorkflowPolicy`). Root
-   * construction never reads it: a metadata-supplied `$onchainPM` or `$onOffRamp` would let whoever
-   * wrote the metadata choose addresses inside the script a root authorizes.
+   * Honoured only where the on-chain root is the authority: `Pool.verifyWorkflowPolicy`, and the
+   * leaves a policy edit starts from, which are re-signed only once they reproduce that root. A new
+   * leaf is never compiled from it: a metadata-supplied `$onchainPM` or `$onOffRamp` would let
+   * whoever wrote the metadata choose addresses inside the script a root authorizes.
    */
   poolContext?: Record<string, HexString>
   /**

@@ -128,9 +128,9 @@ export async function readGuardSnapshot(
   }
   const rampIdsPending: Partial<Record<CentrifugeId, number>> = {}
   for (const destination of entry.destinations) {
-    const owes = plan.entries
-      .slice(0, index)
-      .some((earlier) => earlier.operation === null && earlier.executeOn === destination)
+    const owes =
+      entry.operation?.name === 'onboardHub' ||
+      plan.entries.slice(0, index).some((earlier) => earlier.operation === null && earlier.executeOn === destination)
     if (!owes || destination === hub) continue
     const inputs = await deriveMigrationSpokeInputs(root, pool.id, destination)
     rampIdsPending[destination] = (await rampRegistrationsOf(root, pool.id, destination, inputs)).tokenIds.length

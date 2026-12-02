@@ -41,10 +41,7 @@ export class OnchainPM extends Entity {
   /** Current policy root for the given strategist. `bytes32(0)` means no policy is set. */
   policy(strategist: HexString) {
     return this._query(['policy', strategist.toLowerCase()], () =>
-      combineLatest([
-        this._root.getClient(this.network.centrifugeId),
-        this.network._protocolContext(),
-      ]).pipe(
+      combineLatest([this._root.getClient(this.network.centrifugeId), this.network._protocolContext()]).pipe(
         switchMap(([client, { contractAbis: ABI }]) =>
           from(
             client.readContract({
@@ -447,19 +444,8 @@ export interface PolicyUpdateResult {
 export async function buildPolicyUpdate(req: PolicyUpdateRequest): Promise<PolicyUpdateResult> {
   const { poolId, scId, centrifugeId, onchainPM, strategist, scriptHashes, refund, abis: ABI, protocolVersion } = req
 
-  // Normalise case before building the Merkle tree so the root is deterministic
-  // regardless of whether callers pass checksummed or lowercase hashes.
-  const normalizedHashes = scriptHashes.map((h) => h.toLowerCase() as HexString)
-
   // 1. Build Merkle root over script hashes.
-  //    Empty set → bytes32(0) which disables the strategist entirely.
-  let root: HexString
-  if (normalizedHashes.length === 0) {
-    root = toHex(0, { size: 32 })
-  } else {
-    const { SimpleMerkleTree } = await loadMerkleTree()
-    root = SimpleMerkleTree.of(normalizedHashes).root as HexString
-  }
+  const root = await computePolicyRoot(scriptHashes)
 
   // 2. Payload: strategist address (right-padded, Centrifuge cross-chain encoding) + new root.
   const payload = encode([strategist, root])
@@ -492,6 +478,18 @@ export async function buildPolicyUpdate(req: PolicyUpdateRequest): Promise<Polic
   })
 
   return { root, calldata }
+}
+
+/**
+ * The Merkle root `OnchainPM.policy(strategist)` holds for these leaves. An empty set is `bytes32(0)`, which disables
+ * the strategist. Leaves are lower-cased first, so checksummed and lower-case hashes give the same root.
+ * @internal
+ */
+export async function computePolicyRoot(scriptHashes: HexString[]): Promise<HexString> {
+  const normalizedHashes = scriptHashes.map((h) => h.toLowerCase() as HexString)
+  if (normalizedHashes.length === 0) return toHex(0, { size: 32 })
+  const { SimpleMerkleTree } = await loadMerkleTree()
+  return SimpleMerkleTree.of(normalizedHashes).root as HexString
 }
 
 /**

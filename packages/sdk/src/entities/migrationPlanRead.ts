@@ -13,6 +13,7 @@ import { CentrifugeError } from '../errors.js'
 import type { HexString } from '../types/index.js'
 import { MessageTypeV3_3, messageV3_3 } from '../types/transaction.js'
 import { PoolId, type CentrifugeId } from '../utils/types.js'
+import { simulateCalls, withoutRpcUrls } from '../utils/simulateCalls.js'
 import {
   migrationInputsKey,
   type MigrationHubInputs,
@@ -325,7 +326,7 @@ export class LiveDriver implements MigrationPlanDriver {
     let results: unknown[]
     try {
       results = (
-        await client.simulateCalls({
+        await simulateCalls(client, {
           account: this.operator,
           calls: [...after, call].map((c) => ({ to: c.to, data: c.data, value: c.value })),
         })
@@ -334,7 +335,7 @@ export class LiveDriver implements MigrationPlanDriver {
       return {
         ok: false,
         revert: '0x',
-        error: `the simulation of ${call.label} after ${after.length} earlier call(s) could not run: ${(error as Error).message}`,
+        error: `the simulation of ${call.label} after ${after.length} earlier call(s) could not run: ${withoutRpcUrls((error as Error).message)}`,
         gasUsed: 0n,
         batches: [],
       }
@@ -584,10 +585,11 @@ export async function deriveMigrationPlan(
   pool: Pool,
   options: MigrationPlanOptions = {}
 ): Promise<MigrationPlan> {
+  const migrationRead = firstValueFrom(pool.migration())
   const [migration, version, candidates] = await Promise.all([
-    firstValueFrom(pool.migration()),
+    migrationRead,
     firstValueFrom(pool.protocolVersion()).catch(unresolvedVersion),
-    pool.migrationSpokeCandidates(),
+    migrationRead.then((read) => pool.migrationSpokeCandidates(read?.spokes.map((spoke) => spoke.centrifugeId) ?? [])),
   ])
   const spokes = activeSpokesOf(candidates)
   const unreadableSpokes = unreadableSpokesOf(candidates)

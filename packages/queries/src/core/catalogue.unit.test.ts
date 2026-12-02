@@ -992,6 +992,17 @@ describe("query catalogue (core)", () => {
     expect(BigInt("0")).toBe(0n);
   });
 
+  it("refuses a poolId beyond uint64, which Postgres cannot bind", () => {
+    const max = (2n ** 64n - 1n).toString();
+    expect(catalogue.pool.params.safeParse({ poolId: max }).success).toBe(true);
+    for (const poolId of [(2n ** 64n).toString(), "9".repeat(1_000)]) {
+      expect(catalogue.pool.params.safeParse({ poolId }).success).toBe(false);
+      expect(catalogue.pools.params.safeParse({ ids: [poolId] }).success).toBe(
+        false,
+      );
+    }
+  });
+
   it("refuses a non-canonical poolId on every entry that takes one", () => {
     const tokenId = "0x00010000000000010001000000000001";
     const poolIdOnly = ["pool", "merkleProofManagers"] as const;

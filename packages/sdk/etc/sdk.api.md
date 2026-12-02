@@ -23,7 +23,10 @@ import { BridgeSource } from '@centrifuge/protocol';
 import { Chain } from 'viem';
 import { ChainContract } from 'viem';
 import { ChainEnvironment } from '@centrifuge/protocol';
+import { ChainEstimateFeesPerGasFn } from 'viem';
 import { ChainFees } from 'viem';
+import { ChainFeesFnParameters } from 'viem';
+import { ChainFormatters } from 'viem';
 import { ChainSerializers } from 'viem';
 import { Client as Client_2 } from 'viem';
 import { ContractAbis } from '@centrifuge/protocol';
@@ -64,6 +67,15 @@ import type { OffRampRelayerRow } from '@centrifuge/queries/core';
 import { OnboardHubArgs } from '@centrifuge/protocol';
 import { OnboardHubInput } from '@centrifuge/protocol';
 import { OnboardSpokeInput } from '@centrifuge/protocol';
+import { OPERATION_CATALOGUE } from '@centrifuge/protocol';
+import { operationByAuditAction } from '@centrifuge/protocol';
+import { operationByCall } from '@centrifuge/protocol';
+import { operationByEventKind } from '@centrifuge/protocol';
+import { operationByHookCall } from '@centrifuge/protocol';
+import { operationById } from '@centrifuge/protocol';
+import { operationByPoolAction } from '@centrifuge/protocol';
+import { OperationCall } from '@centrifuge/protocol';
+import { OperationEntry } from '@centrifuge/protocol';
 import { OpStackRpcBlock } from 'viem/chains';
 import { OpStackRpcTransaction } from 'viem/chains';
 import { OpStackRpcTransactionReceipt } from 'viem/chains';
@@ -72,6 +84,7 @@ import type { PageInfo } from '@centrifuge/queries/core';
 import { POOL_MIGRATING } from '@centrifuge/protocol';
 import { PoolMigrationStatus } from '@centrifuge/queries/core';
 import { PrepareTransactionRequestParameters } from 'viem';
+import { Prettify } from 'viem';
 import { ProtocolContext } from '@centrifuge/protocol';
 import { ProtocolVersion } from '@centrifuge/protocol';
 import { ProtocolVersionResolutionError } from '@centrifuge/protocol';
@@ -769,7 +782,7 @@ class Centrifuge {
     adapters(centrifugeId: CentrifugeId): Query<{
         axelarAdapter: `0x${string}` | undefined;
         wormholeAdapter: `0x${string}` | undefined;
-        layerZeroAdapter: `0x${string}`;
+        layerZeroAdapter: `0x${string}` | undefined;
         chainlinkAdapter: `0x${string}` | undefined;
         hyperlaneAdapter: `0x${string}` | undefined;
     }>;
@@ -934,6 +947,60 @@ export const chains: ({
     verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
     readonly formatters?: undefined;
 } | {
+    blockExplorers?: {
+        [key: string]: {
+            name: string;
+            url: string;
+            apiUrl?: string | undefined;
+        };
+        default: {
+            name: string;
+            url: string;
+            apiUrl?: string | undefined;
+        };
+    } | undefined;
+    blockTime?: number | undefined;
+    contracts: {
+        readonly multicall3: {
+            readonly address: "0xcA11bde05977b3631167028862bE2a173976CA11";
+        };
+        readonly ensRegistry?: ChainContract | undefined;
+        readonly ensUniversalResolver?: ChainContract | undefined;
+        readonly erc6492Verifier?: ChainContract | undefined;
+    };
+    ensTlds?: readonly string[] | undefined;
+    id: 998;
+    name: "Hyperliquid EVM Testnet";
+    nativeCurrency: {
+        readonly name: "HYPE";
+        readonly symbol: "HYPE";
+        readonly decimals: 18;
+    };
+    experimental_preconfirmationTime?: number | undefined;
+    rpcUrls: {
+        readonly default: {
+            readonly http: readonly ["https://rpc.hyperliquid-testnet.xyz/evm"];
+        };
+    };
+    sourceId?: number | undefined;
+    supportsTransactionReplacementDetection?: boolean | undefined;
+    testnet: true;
+    custom?: Record<string, unknown> | undefined;
+    extendSchema?: Record<string, unknown> | undefined;
+    fees?: ChainFees<undefined> | undefined;
+    prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | [fn: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | undefined, options: {
+        runAt: readonly ("beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters")[];
+    }] | undefined;
+    serializers?: ChainSerializers<undefined, TransactionSerializable<bigint, number>> | undefined;
+    verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
+    readonly formatters?: undefined;
+} | {
     blockExplorers: {
         readonly default: {
             readonly name: "Pharos Explorer";
@@ -963,6 +1030,111 @@ export const chains: ({
     sourceId?: number | undefined;
     supportsTransactionReplacementDetection?: boolean | undefined;
     testnet?: boolean | undefined;
+    custom?: Record<string, unknown> | undefined;
+    extendSchema?: Record<string, unknown> | undefined;
+    fees?: ChainFees<undefined> | undefined;
+    formatters?: undefined;
+    prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | [fn: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | undefined, options: {
+        runAt: readonly ("beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters")[];
+    }] | undefined;
+    serializers?: ChainSerializers<undefined, TransactionSerializable> | undefined;
+    verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
+} | {
+    blockExplorers: {
+        readonly default: {
+            readonly name: "ADI Explorer";
+            readonly url: "https://explorer.adifoundation.ai";
+        };
+    };
+    blockTime?: number | undefined | undefined;
+    contracts?: {
+        [x: string]: ChainContract | {
+            [sourceId: number]: ChainContract | undefined;
+        } | undefined;
+        ensRegistry?: ChainContract | undefined;
+        ensUniversalResolver?: ChainContract | undefined;
+        multicall3?: ChainContract | undefined;
+        erc6492Verifier?: ChainContract | undefined;
+    } | undefined;
+    ensTlds?: readonly string[] | undefined;
+    id: 36900;
+    name: "ADI_Chain";
+    nativeCurrency: {
+        readonly decimals: 18;
+        readonly name: "ADI";
+        readonly symbol: "ADI";
+    };
+    experimental_preconfirmationTime?: number | undefined | undefined;
+    rpcUrls: {
+        readonly default: {
+            readonly http: readonly ["https://rpc.adifoundation.ai"];
+        };
+    };
+    sourceId?: number | undefined | undefined;
+    supportsTransactionReplacementDetection?: boolean | undefined | undefined;
+    testnet: false;
+    custom?: Record<string, unknown> | undefined;
+    extendSchema?: Record<string, unknown> | undefined;
+    fees?: ChainFees<undefined> | undefined;
+    formatters?: undefined;
+    prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | [fn: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | undefined, options: {
+        runAt: readonly ("beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters")[];
+    }] | undefined;
+    serializers?: ChainSerializers<undefined, TransactionSerializable> | undefined;
+    verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
+} | {
+    blockExplorers?: {
+        [key: string]: {
+            name: string;
+            url: string;
+            apiUrl?: string | undefined;
+        };
+        default: {
+            name: string;
+            url: string;
+            apiUrl?: string | undefined;
+        };
+    } | undefined;
+    blockTime?: number | undefined;
+    contracts?: Prettify<    {
+    [key: string]: ChainContract | {
+    [sourceId: number]: ChainContract | undefined;
+    } | undefined;
+    } & {
+    ensRegistry?: ChainContract | undefined;
+    ensUniversalResolver?: ChainContract | undefined;
+    multicall3?: ChainContract | undefined;
+    erc6492Verifier?: ChainContract | undefined;
+    }> | undefined;
+    ensTlds?: readonly string[] | undefined;
+    id: 99999;
+    name: "ADI Testnet";
+    nativeCurrency: {
+        readonly decimals: 18;
+        readonly name: "ADI";
+        readonly symbol: "ADI";
+    };
+    experimental_preconfirmationTime?: number | undefined;
+    rpcUrls: {
+        readonly default: {
+            readonly http: readonly [];
+        };
+    };
+    sourceId?: number | undefined;
+    supportsTransactionReplacementDetection?: boolean | undefined;
+    testnet: true;
     custom?: Record<string, unknown> | undefined;
     extendSchema?: Record<string, unknown> | undefined;
     fees?: ChainFees<undefined> | undefined;
@@ -1917,40 +2089,100 @@ export const chains: ({
     serializers?: ChainSerializers<undefined, TransactionSerializable> | undefined;
     verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
 } | {
-    blockExplorers?: {
-        [key: string]: {
-            name: string;
-            url: string;
-            apiUrl?: string | undefined;
+    blockExplorers: {
+        readonly default: {
+            readonly name: "Etherscan";
+            readonly url: "https://lineascan.build";
+            readonly apiUrl: "https://api.lineascan.build/api";
         };
-        default: {
-            name: string;
-            url: string;
-            apiUrl?: string | undefined;
+    };
+    blockTime: 2000;
+    contracts: {
+        readonly multicall3: {
+            readonly address: "0xcA11bde05977b3631167028862bE2a173976CA11";
+            readonly blockCreated: 42;
         };
-    } | undefined | undefined;
-    blockTime?: number | undefined | undefined;
-    contracts?: {
-        [x: string]: ChainContract | {
-            [sourceId: number]: ChainContract | undefined;
-        } | undefined;
-        ensRegistry?: ChainContract | undefined;
-        ensUniversalResolver?: ChainContract | undefined;
-        multicall3?: ChainContract | undefined;
-        erc6492Verifier?: ChainContract | undefined;
-    } | undefined;
-    ensTlds?: readonly string[] | undefined;
-    id: 998;
-    name: "Hyperliquid EVM Testnet";
+        readonly ensRegistry: {
+            readonly address: "0x50130b669B28C339991d8676FA73CF122a121267";
+            readonly blockCreated: 6682888;
+        };
+        readonly ensUniversalResolver: {
+            readonly address: "0x4D41762915F83c76EcaF6776d9b08076aA32b492";
+            readonly blockCreated: 22222151;
+        };
+    };
+    ensTlds: readonly [".linea.eth"];
+    id: 59144;
+    name: "Linea Mainnet";
     nativeCurrency: {
-        readonly name: "HYPE";
-        readonly symbol: "HYPE";
+        readonly name: "Linea Ether";
+        readonly symbol: "ETH";
         readonly decimals: 18;
     };
     experimental_preconfirmationTime?: number | undefined | undefined;
     rpcUrls: {
         readonly default: {
-            readonly http: readonly ["https://rpc.hyperliquid-testnet.xyz/evm"];
+            readonly http: readonly ["https://rpc.linea.build"];
+            readonly webSocket: readonly ["wss://rpc.linea.build"];
+        };
+    };
+    sourceId?: number | undefined | undefined;
+    supportsTransactionReplacementDetection?: boolean | undefined | undefined;
+    testnet: false;
+    custom?: Record<string, unknown> | undefined;
+    extendSchema?: Record<string, unknown> | undefined;
+    fees: {
+        readonly estimateFeesPerGas: (input: Parameters<ChainEstimateFeesPerGasFn>[0]) => ReturnType<ChainEstimateFeesPerGasFn>;
+        readonly maxPriorityFeePerGas: (input: ChainFeesFnParameters<ChainFormatters | undefined>) => Promise<bigint | null>;
+    };
+    formatters?: undefined;
+    prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | [fn: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | undefined, options: {
+        runAt: readonly ("beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters")[];
+    }] | undefined;
+    serializers?: ChainSerializers<undefined, TransactionSerializable> | undefined;
+    verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
+} | {
+    blockExplorers: {
+        readonly default: {
+            readonly name: "Etherscan";
+            readonly url: "https://sepolia.lineascan.build";
+            readonly apiUrl: "https://api-sepolia.lineascan.build/api";
+        };
+    };
+    blockTime?: number | undefined | undefined;
+    contracts: {
+        readonly multicall3: {
+            readonly address: "0xca11bde05977b3631167028862be2a173976ca11";
+            readonly blockCreated: 227427;
+        };
+        readonly ensRegistry: {
+            readonly address: "0x5B2636F0f2137B4aE722C01dd5122D7d3e9541f7";
+            readonly blockCreated: 2395094;
+        };
+        readonly ensUniversalResolver: {
+            readonly address: "0x4D41762915F83c76EcaF6776d9b08076aA32b492";
+            readonly blockCreated: 17168484;
+        };
+    };
+    ensTlds: readonly [".linea.eth"];
+    id: 59141;
+    name: "Linea Sepolia Testnet";
+    nativeCurrency: {
+        readonly name: "Linea Ether";
+        readonly symbol: "ETH";
+        readonly decimals: 18;
+    };
+    experimental_preconfirmationTime?: number | undefined | undefined;
+    rpcUrls: {
+        readonly default: {
+            readonly http: readonly ["https://rpc.sepolia.linea.build"];
+            readonly webSocket: readonly ["wss://rpc.sepolia.linea.build"];
         };
     };
     sourceId?: number | undefined | undefined;
@@ -1958,7 +2190,10 @@ export const chains: ({
     testnet: true;
     custom?: Record<string, unknown> | undefined;
     extendSchema?: Record<string, unknown> | undefined;
-    fees?: ChainFees<undefined> | undefined;
+    fees: {
+        readonly estimateFeesPerGas: (input: Parameters<ChainEstimateFeesPerGasFn>[0]) => ReturnType<ChainEstimateFeesPerGasFn>;
+        readonly maxPriorityFeePerGas: (input: ChainFeesFnParameters<ChainFormatters | undefined>) => Promise<bigint | null>;
+    };
     formatters?: undefined;
     prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
         client: Client_2;
@@ -2451,6 +2686,98 @@ export const chains: ({
 } | {
     blockExplorers: {
         readonly default: {
+            readonly name: "Blockscout";
+            readonly url: "https://robinhoodchain.blockscout.com";
+            readonly apiUrl: "https://robinhoodchain.blockscout.com/api";
+        };
+    };
+    blockTime: 100;
+    contracts: {
+        readonly multicall3: {
+            readonly address: "0xca11bde05977b3631167028862be2a173976ca11";
+        };
+    };
+    ensTlds?: readonly string[] | undefined;
+    id: 4663;
+    name: "Robinhood Chain";
+    nativeCurrency: {
+        readonly name: "Ether";
+        readonly symbol: "ETH";
+        readonly decimals: 18;
+    };
+    experimental_preconfirmationTime?: number | undefined | undefined;
+    rpcUrls: {
+        readonly default: {
+            readonly http: readonly ["https://rpc.mainnet.chain.robinhood.com"];
+        };
+    };
+    sourceId?: number | undefined | undefined;
+    supportsTransactionReplacementDetection?: boolean | undefined | undefined;
+    testnet?: boolean | undefined | undefined;
+    custom?: Record<string, unknown> | undefined;
+    extendSchema?: Record<string, unknown> | undefined;
+    fees?: ChainFees<undefined> | undefined;
+    formatters?: undefined;
+    prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | [fn: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | undefined, options: {
+        runAt: readonly ("beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters")[];
+    }] | undefined;
+    serializers?: ChainSerializers<undefined, TransactionSerializable> | undefined;
+    verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
+} | {
+    blockExplorers: {
+        readonly default: {
+            readonly name: "Blockscout";
+            readonly url: "https://explorer.testnet.chain.robinhood.com";
+            readonly apiUrl: "https://explorer.testnet.chain.robinhood.com/api";
+        };
+    };
+    blockTime?: number | undefined | undefined;
+    contracts: {
+        readonly multicall3: {
+            readonly address: "0xca11bde05977b3631167028862be2a173976ca11";
+        };
+    };
+    ensTlds?: readonly string[] | undefined;
+    id: 46630;
+    name: "Robinhood Chain Testnet";
+    nativeCurrency: {
+        readonly name: "Sepolia Ether";
+        readonly symbol: "ETH";
+        readonly decimals: 18;
+    };
+    experimental_preconfirmationTime?: number | undefined | undefined;
+    rpcUrls: {
+        readonly default: {
+            readonly http: readonly ["https://rpc.testnet.chain.robinhood.com"];
+        };
+    };
+    sourceId?: number | undefined | undefined;
+    supportsTransactionReplacementDetection?: boolean | undefined | undefined;
+    testnet: true;
+    custom?: Record<string, unknown> | undefined;
+    extendSchema?: Record<string, unknown> | undefined;
+    fees?: ChainFees<undefined> | undefined;
+    formatters?: undefined;
+    prepareTransactionRequest?: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | [fn: ((args: PrepareTransactionRequestParameters, options: {
+        client: Client_2;
+        phase: "beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters";
+    }) => Promise<PrepareTransactionRequestParameters>) | undefined, options: {
+        runAt: readonly ("beforeFillTransaction" | "beforeFillParameters" | "afterFillParameters")[];
+    }] | undefined;
+    serializers?: ChainSerializers<undefined, TransactionSerializable> | undefined;
+    verifyHash?: ((client: Client_2, parameters: VerifyHashActionParameters) => Promise<VerifyHashActionReturnType>) | undefined;
+} | {
+    blockExplorers: {
+        readonly default: {
             readonly name: "Etherscan";
             readonly url: "https://sepolia.etherscan.io";
             readonly apiUrl: "https://api-sepolia.etherscan.io/api";
@@ -2601,7 +2928,9 @@ export function checkAddressLiterals(action: SelectorActionWithInputs, describe:
 variables?: Record<string, string>): RuleViolation[];
 
 // @public
-export function checkApprovalExactness(template: ApprovalTemplate, describe: (index: number) => string): RuleViolation[];
+export function checkApprovalExactness(template: ApprovalTemplate, describe: (index: number) => string, options?: {
+    runsAsScript?: boolean;
+}): RuleViolation[];
 
 // @public
 export function checkDuplicateWorkflowIds(workflows: CatalogWorkflowEntry[]): RuleViolation[];
@@ -2923,6 +3252,13 @@ export { defaultDeploymentRegistry }
 
 export { DeployedContractVersionError }
 
+// @public
+export type DeployedHubPolicyStatus = {
+    type: 'DeployedHubPolicy';
+    address: HexString;
+    skipped: boolean;
+};
+
 // @public (undocumented)
 export type DeployedOnchainPMStatus = {
     type: 'DeployedOnchainPM';
@@ -3153,9 +3489,59 @@ export interface HubExecutionPolicy {
 }
 
 // @public
+export interface HubPolicyAllowlistEntry {
+    caller: HexString;
+    poolId: bigint;
+    selectors: HexString[];
+}
+
+// @public
+export interface HubPolicyCommittedPrice {
+    computedAt: bigint;
+    price: Price;
+    shareClassId: ShareClassId;
+}
+
+// @public
+export interface HubPolicyConfig {
+    allowlist: HubPolicyAllowlistEntry[];
+    bridgingHook: HexString;
+    delay: bigint;
+    escalation: bigint;
+    expiry: bigint;
+    isRestrictionUpdateInstant: boolean;
+    maxAbsolutePriceDelta: bigint;
+    maxBrmPriceDeviation: bigint;
+    navManager: HexString;
+    onchainAccounting: boolean;
+    oracleValuation: HexString;
+    requestManager: HexString;
+    simplePriceManager: HexString;
+    thresholdPerSecond: bigint;
+}
+
+// @public
+export interface HubPolicyDependencies {
+    bridgingHook: HexString;
+    committedPrices: HubPolicyCommittedPrice[];
+    installedPolicy: HexString;
+    navManager: HexString;
+    oracleValuation: HexString;
+    requestManager: HexString;
+    simplePriceManager: HexString;
+    usesOnchainNav: boolean;
+}
+
+// @public
 export class HubPolicyPreflightError extends CentrifugeError {
     // (undocumented)
     name: string;
+}
+
+// @public
+export interface HubPolicyPreview {
+    address: HexString;
+    deployed: boolean;
 }
 
 // @public
@@ -4267,6 +4653,8 @@ export type OnOfframpManagerStatus = {
     crosschainInProgress: ManagerProgress;
 };
 
+export { OPERATION_CATALOGUE }
+
 // @public
 export type OperationApprovedStatus = {
     id: string;
@@ -4298,6 +4686,20 @@ export type OperationAwaitingCrosschainDeliveryStatus = {
     messageTypes: MessageTypeWithSubType[];
 };
 
+export { operationByAuditAction }
+
+export { operationByCall }
+
+export { operationByEventKind }
+
+export { operationByHookCall }
+
+export { operationById }
+
+export { operationByPoolAction }
+
+export { OperationCall }
+
 // @public (undocumented)
 export type OperationConfirmedStatus = {
     id: string;
@@ -4316,6 +4718,8 @@ export type OperationCustodialHandoffStatus = {
     signerType: 'fordefi';
     status: string;
 };
+
+export { OperationEntry }
 
 // @public
 export type OperationOutOfPolicyStatus = {
@@ -4375,7 +4779,7 @@ export type OperationSigningStatus = {
 };
 
 // @public (undocumented)
-export type OperationStatus = OperationSigningStatus | OperationSigningMessageStatus | OperationSignedMessageStatus | OperationPendingStatus | OperationConfirmedStatus | OperationSwitchChainStatus | OperationCustodialHandoffStatus | OperationQueuedStatus | OperationAwaitingApprovalsStatus | OperationApprovedStatus | OperationRejectedStatus | OperationTrackedConfirmedStatus | OperationUnknownTxStateStatus | SimulationStatus | OperationOutOfPolicyStatus | DeployedOnOfframpManagerStatus | DeployedOnchainPMStatus | OperationAwaitingCrosschainDeliveryStatus;
+export type OperationStatus = OperationSigningStatus | OperationSigningMessageStatus | OperationSignedMessageStatus | OperationPendingStatus | OperationConfirmedStatus | OperationSwitchChainStatus | OperationCustodialHandoffStatus | OperationQueuedStatus | OperationAwaitingApprovalsStatus | OperationApprovedStatus | OperationRejectedStatus | OperationTrackedConfirmedStatus | OperationUnknownTxStateStatus | SimulationStatus | OperationOutOfPolicyStatus | DeployedOnOfframpManagerStatus | DeployedOnchainPMStatus | DeployedHubPolicyStatus | OperationAwaitingCrosschainDeliveryStatus;
 
 // @public (undocumented)
 export type OperationStatusType = 'SwitchingChain' | 'SigningTransaction' | 'SigningMessage' | 'SignedMessage' | 'TransactionPending' | 'TransactionConfirmed' | 'CustodialHandoff' | 'Queued' | 'AwaitingApprovals' | 'Approved' | 'Rejected' | 'Confirmed' | 'UnknownTxState' | 'AwaitingCrosschainDelivery';
@@ -4566,6 +4970,32 @@ export type PolicyEntryInput = {
     builtWith?: string;
 };
 
+// @public
+export class PolicyRootMismatchError extends CentrifugeError {
+    constructor(message: string, details: {
+        strategist: HexString;
+        centrifugeId: number;
+        onchainRoot: HexString;
+        recordedRoot: HexString;
+        unknownLeaves: PolicyRootUnknownLeaf[];
+        policyUpdatedAt?: string;
+    });
+    readonly centrifugeId: number;
+    // (undocumented)
+    name: string;
+    readonly onchainRoot: HexString;
+    readonly policyUpdatedAt?: string;
+    readonly recordedRoot: HexString;
+    readonly strategist: HexString;
+    readonly unknownLeaves: PolicyRootUnknownLeaf[];
+}
+
+// @public
+export type PolicyRootUnknownLeaf = {
+    workflowRef: string;
+    reason: string;
+};
+
 // @public (undocumented)
 export interface PolicyUpdateRequest {
     abis: ContractAbis;
@@ -4602,6 +5032,15 @@ export class Pool extends Entity {
         excludedActions?: number[];
         scId?: HexString;
     }): Promise<OperationStatus>;
+    assertPolicyRootReproduces(input: {
+        strategist: HexString;
+        centrifugeId: number;
+        entries?: WorkflowPolicyEntry[];
+        scId?: HexString;
+    }): Promise<{
+        onchainRoot: HexString;
+        leaves: WorkflowPolicyLeaf[];
+    }>;
     authorizations(): Query<PoolAuthorizationList>;
     balanceSheetManagers(): Query<{
         address: `0x${string}`;
@@ -4630,10 +5069,11 @@ export class Pool extends Entity {
     deployedAdapters(centrifugeId: CentrifugeId): Query<{
         axelarAdapter: `0x${string}` | undefined;
         wormholeAdapter: `0x${string}` | undefined;
-        layerZeroAdapter: `0x${string}`;
+        layerZeroAdapter: `0x${string}` | undefined;
         chainlinkAdapter: `0x${string}` | undefined;
         hyperlaneAdapter: `0x${string}` | undefined;
     }>;
+    deployHubPolicy(config: HubPolicyConfig): Transaction;
     deployToNetworks(deployments: {
         centrifugeId: CentrifugeId;
         shareClasses: {
@@ -4698,9 +5138,11 @@ export class Pool extends Entity {
     }>;
     hasClaimsAfterExecution(datas: HexString[]): boolean;
     hubExecutionPolicy(): Query<HubExecutionPolicy | null>;
+    hubPolicyDependencies(): Query<HubPolicyDependencies>;
     // (undocumented)
     id: PoolId;
     initiateAuthorizations(datas: HexString[]): Transaction;
+    installHubPolicy(policy: HexString): Transaction;
     isAllowed(action: MigrationAction | PoolActionName, centrifugeId: CentrifugeId, options?: {
         destinationCentrifugeId?: CentrifugeId;
     }): Query<MigrationGateAnswer>;
@@ -4753,6 +5195,12 @@ export class Pool extends Entity {
     poolManagers(): Query<{
         address: `0x${string}`;
     }[]>;
+    previewHubPolicy(config: HubPolicyConfig): Query<HubPolicyPreview>;
+    previewPolicyRootReset(input: {
+        strategist: HexString;
+        centrifugeId: number;
+        scId?: HexString;
+    }): Promise<WorkflowPolicyResetPreview>;
     protocolVersion(): Query<string>;
     refreshHubPolicyReads(): void;
     remoteGlobalAdapters(centrifugeId: CentrifugeId): Query<{
@@ -4766,6 +5214,12 @@ export class Pool extends Entity {
     }): Promise<OperationStatus>;
     // (undocumented)
     get reports(): PoolReports;
+    resetPolicyRootToMetadata(input: {
+        strategist: HexString;
+        centrifugeId: number;
+        expectedRoot: HexString;
+        scId?: HexString;
+    }): Promise<OperationStatus>;
     scheduleOutOfPolicy(status: OperationOutOfPolicyStatus): Transaction;
     setAdapters(updates: {
         centrifugeId: CentrifugeId;
@@ -5225,7 +5679,7 @@ export class PoolShareYieldsReport extends Entity {
 }
 
 // @public (undocumented)
-export const PRECHECK_CODES: readonly ["gateway.hubToSpoke.noExecutedOnLane", "gateway.hubToSpoke.notExecuted", "gateway.hubToSpoke.parkedTransferIgnored", "gateway.hubToSpoke.sameChainSpoke", "gateway.hubToSpoke.summary", "gateway.quiet.candidatesGap", "gateway.quiet.deferredToSpokes", "gateway.quiet.messageInFlight", "gateway.quiet.parkedTransferIgnored", "gateway.quiet.stuckPriceNotifies", "gateway.quiet.stuckSetPoolAdapters", "gateway.quiet.summary", "gateway.quiet.underpaidNotQueried", "hub.admins.admin", "hub.admins.candidatesGap", "hub.admins.issuerContract", "hub.admins.leftOnV32", "hub.admins.noLiveManager", "hub.admins.removedByOnboard", "hub.armingRecord.notArmed", "hub.assets.summary", "hub.breaker.circuitBreaker", "hub.identity.summary", "hub.identity.unknownToRegistry", "hub.investorOrders.candidatesGap", "hub.investorOrders.depositPending", "hub.investorOrders.investorSetGap", "hub.investorOrders.queuedDeposit", "hub.investorOrders.queuedDepositCancelling", "hub.investorOrders.queuedRedeem", "hub.investorOrders.queuedRedeemCancelling", "hub.investorOrders.redeemPending", "hub.investorOrders.summary", "hub.investorOrders.unclaimedDepositRounds", "hub.investorOrders.unclaimedRedeemRounds", "hub.liabilities.liability", "hub.liabilities.summary", "hub.operator.liveManager", "hub.operator.notInCandidates", "hub.operator.notManager", "hub.orders.depositEpochsCarried", "hub.orders.depositNotIssued", "hub.orders.pendingDeposit", "hub.orders.pendingRedeem", "hub.orders.redeemEpochsCarried", "hub.orders.redeemNotRevoked", "hub.orders.summary", "hub.reservation.notReserved", "hub.reservation.pastInitiate", "hub.reservation.reserved", "hub.reservation.unread", "hub.spokes.inactive", "hub.spokes.notRead", "hub.spokes.nothingToArm", "hub.spokes.setGap", "hub.spokes.sources", "hub.spokes.unreadable", "lanes.kindMismatch", "lanes.layerZeroOnly", "lanes.noClient", "lanes.noPoolAdapters", "lanes.noV33Stack", "lanes.peerSide", "lanes.peerUnreadable", "lanes.side", "migration.onV33", "spoke.assetIds.diverged", "spoke.assetIds.noV33Registry", "spoke.assetIds.renamedOnRotation", "spoke.assetIds.summary", "spoke.assetPrices.summary", "spoke.claimables.cancelledDeposit", "spoke.claimables.cancelledRedeem", "spoke.claimables.candidatesGap", "spoke.claimables.investorSetGap", "spoke.claimables.maxMint", "spoke.claimables.maxWithdraw", "spoke.claimables.pendingDeposit", "spoke.claimables.pendingRedeem", "spoke.claimables.summary", "spoke.classes.none", "spoke.classes.token", "spoke.escrow.alreadyRotated", "spoke.escrow.balanced", "spoke.escrow.belowTotals", "spoke.escrow.erc6909.accountingTokenDropped", "spoke.escrow.erc6909.leftBehind", "spoke.escrow.erc6909.positionsGap", "spoke.escrow.erc6909.stayed", "spoke.escrow.foreign.admitsUnknown", "spoke.escrow.foreign.noHook", "spoke.escrow.foreign.notOursRefuses", "spoke.escrow.foreign.refusesUnknown", "spoke.escrow.ownShares", "spoke.escrow.reservations", "spoke.escrow.reservedReleased", "spoke.escrow.reservedWillRelease", "spoke.escrow.summary", "spoke.escrow.surplus", "spoke.foreignShareTokens.classCeiling", "spoke.foreignShareTokens.crossCheck", "spoke.foreignShareTokens.escrowAdmitted", "spoke.foreignShareTokens.escrowNotAdmitted", "spoke.foreignShareTokens.indexerDisagrees", "spoke.foreignShareTokens.membershipLapsed", "spoke.foreignShareTokens.noIndexerEntry", "spoke.foreignShareTokens.outsideProbe", "spoke.foreignShareTokens.probeEdge", "spoke.foreignShareTokens.probeSource", "spoke.foreignShareTokens.summary", "spoke.holderMemberships.holdsWithoutMembership", "spoke.holderMemberships.hookUnreadable", "spoke.holderMemberships.member", "spoke.holderMemberships.summary", "spoke.hookManagers.grant", "spoke.hookManagers.noHooks", "spoke.hookManagers.notEnumerated", "spoke.hookManagers.summary", "spoke.hookManagers.sweepGap", "spoke.hooks.alreadyV33", "spoke.hooks.kindChanges", "spoke.hooks.mapSource", "spoke.hooks.mapped", "spoke.hooks.mappedSameKind", "spoke.hooks.missingFromMap", "spoke.hooks.noHook", "spoke.hooks.notOurs", "spoke.hooks.targetsUnread", "spoke.managers.balanceSheet", "spoke.managers.balanceSheetGap", "spoke.managers.gatewayGap", "spoke.managers.gatewaySweep", "spoke.managers.gatewaySweepEmpty", "spoke.managers.liveGatewayManager", "spoke.managers.summary", "spoke.pointer.arm", "spoke.pointer.frozen", "spoke.pointer.notArm", "spoke.pointer.vaultless", "spoke.ramps.assetNotRegistered", "spoke.ramps.assetOnSpoke", "spoke.ramps.assetOnSpokeAndHub", "spoke.ramps.assetRegisteredLater", "spoke.ramps.assetUnknownToHub", "spoke.ramps.classMissing", "spoke.ramps.config", "spoke.ramps.configGap", "spoke.ramps.instanceMismatch", "spoke.ramps.noConfig", "spoke.ramps.noV33Stack", "spoke.ramps.notBound", "spoke.ramps.notGranted", "spoke.ramps.notRelayer", "spoke.ramps.preview", "spoke.ramps.replayed", "spoke.ramps.summary", "spoke.ramps.twoForOneClass", "spoke.report.stopped", "spoke.syncReserves.maxReserve", "spoke.syncReserves.summary", "spoke.valuations.answers", "spoke.valuations.noCode", "spoke.valuations.notCarried", "spoke.valuations.stackValuation", "spoke.valuations.wrongShape", "spoke.vaults.alreadyConfigured", "spoke.vaults.notWarded", "spoke.vaults.setGap", "spoke.vaults.summary", "spoke.vaults.unknownToRegistry", "spoke.vaults.vault", "spoke.vaults.wardSummary"];
+export const PRECHECK_CODES: readonly ["gateway.hubToSpoke.noExecutedOnLane", "gateway.hubToSpoke.notExecuted", "gateway.hubToSpoke.parkedTransferIgnored", "gateway.hubToSpoke.sameChainSpoke", "gateway.hubToSpoke.summary", "gateway.quiet.candidatesGap", "gateway.quiet.deferredToSpokes", "gateway.quiet.messageInFlight", "gateway.quiet.parkedTransferIgnored", "gateway.quiet.stuckPriceNotifies", "gateway.quiet.stuckSetPoolAdapters", "gateway.quiet.summary", "gateway.quiet.underpaidNotQueried", "hub.admins.admin", "hub.admins.candidatesGap", "hub.admins.issuerContract", "hub.admins.leftOnV32", "hub.admins.noLiveManager", "hub.admins.removedByOnboard", "hub.armingRecord.notArmed", "hub.assets.summary", "hub.breaker.circuitBreaker", "hub.identity.summary", "hub.identity.unknownToRegistry", "hub.investorOrders.candidatesGap", "hub.investorOrders.depositPending", "hub.investorOrders.investorSetGap", "hub.investorOrders.queuedDeposit", "hub.investorOrders.queuedDepositCancelling", "hub.investorOrders.queuedRedeem", "hub.investorOrders.queuedRedeemCancelling", "hub.investorOrders.redeemPending", "hub.investorOrders.summary", "hub.investorOrders.unclaimedDepositRounds", "hub.investorOrders.unclaimedRedeemRounds", "hub.liabilities.liability", "hub.liabilities.summary", "hub.operator.liveManager", "hub.operator.notInCandidates", "hub.operator.notManager", "hub.orders.depositEpochsCarried", "hub.orders.depositNotIssued", "hub.orders.pendingDeposit", "hub.orders.pendingRedeem", "hub.orders.redeemEpochsCarried", "hub.orders.redeemNotRevoked", "hub.orders.summary", "hub.reservation.notReserved", "hub.reservation.pastInitiate", "hub.reservation.reserved", "hub.reservation.unread", "hub.spokes.inactive", "hub.spokes.notRead", "hub.spokes.nothingToArm", "hub.spokes.setGap", "hub.spokes.sources", "hub.spokes.unreadable", "lanes.kindMismatch", "lanes.layerZeroOnly", "lanes.noClient", "lanes.noPoolAdapters", "lanes.noV33Stack", "lanes.peerSide", "lanes.peerUnreadable", "lanes.side", "migration.onV33", "spoke.assetIds.diverged", "spoke.assetIds.noV33Registry", "spoke.assetIds.renamedOnRotation", "spoke.assetIds.summary", "spoke.assetPrices.summary", "spoke.claimables.cancelledDeposit", "spoke.claimables.cancelledRedeem", "spoke.claimables.candidatesGap", "spoke.claimables.investorSetGap", "spoke.claimables.maxMint", "spoke.claimables.maxWithdraw", "spoke.claimables.pendingDeposit", "spoke.claimables.pendingRedeem", "spoke.claimables.summary", "spoke.classes.none", "spoke.classes.token", "spoke.escrow.alreadyRotated", "spoke.escrow.balanced", "spoke.escrow.belowTotals", "spoke.escrow.erc6909.accountingTokenDropped", "spoke.escrow.erc6909.leftBehind", "spoke.escrow.erc6909.positionsGap", "spoke.escrow.erc6909.stayed", "spoke.escrow.foreign.admitsUnknown", "spoke.escrow.foreign.noHook", "spoke.escrow.foreign.notOursRefuses", "spoke.escrow.foreign.probeFailed", "spoke.escrow.foreign.refusesUnknown", "spoke.escrow.ownShares", "spoke.escrow.reservations", "spoke.escrow.reservedReleased", "spoke.escrow.reservedWillRelease", "spoke.escrow.summary", "spoke.escrow.surplus", "spoke.foreignShareTokens.classCeiling", "spoke.foreignShareTokens.crossCheck", "spoke.foreignShareTokens.escrowAdmitted", "spoke.foreignShareTokens.escrowNotAdmitted", "spoke.foreignShareTokens.indexerDisagrees", "spoke.foreignShareTokens.membershipLapsed", "spoke.foreignShareTokens.noIndexerEntry", "spoke.foreignShareTokens.outsideProbe", "spoke.foreignShareTokens.probeEdge", "spoke.foreignShareTokens.probeSource", "spoke.foreignShareTokens.summary", "spoke.holderMemberships.holdsWithoutMembership", "spoke.holderMemberships.hookUnreadable", "spoke.holderMemberships.member", "spoke.holderMemberships.summary", "spoke.hookManagers.grant", "spoke.hookManagers.noHooks", "spoke.hookManagers.notEnumerated", "spoke.hookManagers.summary", "spoke.hookManagers.sweepGap", "spoke.hooks.alreadyV33", "spoke.hooks.kindChanges", "spoke.hooks.mapSource", "spoke.hooks.mapped", "spoke.hooks.mappedSameKind", "spoke.hooks.missingFromMap", "spoke.hooks.noHook", "spoke.hooks.notOurs", "spoke.hooks.targetsUnread", "spoke.managers.balanceSheet", "spoke.managers.balanceSheetGap", "spoke.managers.gatewayGap", "spoke.managers.gatewaySweep", "spoke.managers.gatewaySweepAfterDeploy", "spoke.managers.gatewaySweepDeployUnchecked", "spoke.managers.gatewaySweepEmpty", "spoke.managers.liveGatewayManager", "spoke.managers.liveGatewayManagerNotInOffboard", "spoke.managers.summary", "spoke.pointer.arm", "spoke.pointer.frozen", "spoke.pointer.notArm", "spoke.pointer.vaultless", "spoke.ramps.assetNotRegistered", "spoke.ramps.assetOnSpoke", "spoke.ramps.assetOnSpokeAndHub", "spoke.ramps.assetRegisteredLater", "spoke.ramps.assetUnknownToHub", "spoke.ramps.classMissing", "spoke.ramps.config", "spoke.ramps.configGap", "spoke.ramps.instanceMismatch", "spoke.ramps.noConfig", "spoke.ramps.noV33Stack", "spoke.ramps.notBound", "spoke.ramps.notGranted", "spoke.ramps.notRelayer", "spoke.ramps.preview", "spoke.ramps.replayed", "spoke.ramps.summary", "spoke.ramps.twoForOneClass", "spoke.report.stopped", "spoke.syncReserves.maxReserve", "spoke.syncReserves.summary", "spoke.valuations.answers", "spoke.valuations.noCode", "spoke.valuations.notCarried", "spoke.valuations.stackValuation", "spoke.valuations.wrongShape", "spoke.vaults.alreadyConfigured", "spoke.vaults.notWarded", "spoke.vaults.setGap", "spoke.vaults.summary", "spoke.vaults.unknownToRegistry", "spoke.vaults.vault", "spoke.vaults.wardSummary"];
 
 // @public (undocumented)
 export type PreCheckAmount = {
@@ -5959,9 +6413,14 @@ export class ShareClass extends Entity {
     setMaxAssetPriceAge(assetId: AssetId, maxPriceAge: number): Transaction;
     // (undocumented)
     setMaxSharePriceAge(centrifugeId: CentrifugeId, maxPriceAge: number): Transaction;
+    sharePriceUpdates(range?: {
+        from?: Date;
+        to?: Date;
+    }): Query<SharePriceUpdate[]>;
     unfreezeMember(address: HexString, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
     updateHook(centrifugeId: CentrifugeId, hook: HexString): Transaction;
     updateHookAndValuation(centrifugeId: CentrifugeId, hook?: HexString, valuation?: HexString): Transaction;
+    updateHookManager(centrifugeId: CentrifugeId, manager: HexString, canManage?: boolean): Transaction;
     updateMember(address: HexString, validUntil: number, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
     updateMembers(members: {
         address: HexString;
@@ -6047,6 +6506,13 @@ export type SharePricesReportFilter = DataReportFilter & {
 };
 
 // @public
+export interface SharePriceUpdate {
+    committedAt: Date;
+    computedAt: Date | null;
+    price: Price;
+}
+
+// @public
 export interface SharePriceWriteOptions {
     refundAddress?: HexString;
     skipNetworks?: CentrifugeId[];
@@ -6112,6 +6578,18 @@ export { SpokeGateState }
 
 // @public
 export const STATICCALL: 2;
+
+// @public
+export class StdHubPolicyFactoryMissingError extends CentrifugeError {
+    constructor(message: string, details: {
+        poolId: string;
+        centrifugeId: CentrifugeId;
+    });
+    readonly centrifugeId: CentrifugeId;
+    // (undocumented)
+    name: string;
+    readonly poolId: string;
+}
 
 // @public
 export type TabBlock = TextBlock | TableBlock | ChartBlock | KpiGroupBlock;
@@ -6403,6 +6881,9 @@ export interface WorkflowDefinition {
     workflowRef: string;
 }
 
+// @public (undocumented)
+export function workflowDefinitionHash(workflow: MarketplaceWorkflow): HexString;
+
 // @public
 export interface WorkflowPolicy {
     // (undocumented)
@@ -6435,6 +6916,33 @@ export interface WorkflowPolicyEntry {
     // (undocumented)
     workflowRef: string;
 }
+
+// @public
+export type WorkflowPolicyLeaf = {
+    workflowRef: string;
+    scriptHash: HexString;
+};
+
+// @public
+export type WorkflowPolicyResetPreview = {
+    centrifugeId: number;
+    onchainPM: HexString;
+    onchainRoot: HexString;
+    recordedRoot: HexString;
+    recordedMatchesOnchain: boolean;
+    root: HexString;
+    leaves: WorkflowPolicyLeaf[];
+    added: WorkflowPolicyLeaf[];
+    removed: WorkflowPolicyLeaf[];
+    dropped: {
+        workflowRef: string;
+        reason: string;
+    }[];
+    untouched: {
+        workflowRef: string;
+        reason: string;
+    }[];
+};
 
 // @public
 export type WorkflowStateSlot = {
@@ -6491,7 +6999,7 @@ export function worklistSnapshot(items: readonly MigrationDrainItem[]): Migratio
 // Warnings were encountered during analysis:
 //
 // src/types/poolInput.ts:36:3 - (ae-forgotten-export) The symbol "FileType_2" needs to be exported by the entry point index.d.ts
-// src/types/transaction.ts:127:3 - (ae-forgotten-export) The symbol "SimulationResult" needs to be exported by the entry point index.d.ts
+// src/types/transaction.ts:128:3 - (ae-forgotten-export) The symbol "SimulationResult" needs to be exported by the entry point index.d.ts
 
 // (No @packageDocumentation comment for this package)
 

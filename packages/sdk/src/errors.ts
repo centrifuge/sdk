@@ -339,6 +339,23 @@ export class RepayBatchError extends CentrifugeError {
 }
 
 /**
+ * A hub policy was asked for on a chain whose address book lists no `StdHubPolicyFactory`, so there is no address to
+ * preview or deploy it at. Raised before anything is signed. A policy that already exists can still be installed.
+ */
+export class StdHubPolicyFactoryMissingError extends CentrifugeError {
+  override name = 'StdHubPolicyFactoryMissingError'
+  /** The pool the policy was asked for. */
+  readonly poolId: string
+  /** The pool's hub chain, where the factory would be. */
+  readonly centrifugeId: CentrifugeId
+  constructor(message: string, details: { poolId: string; centrifugeId: CentrifugeId }) {
+    super(message)
+    this.poolId = details.poolId
+    this.centrifugeId = details.centrifugeId
+  }
+}
+
+/**
  * `deploy()` would make `AdapterFailover` the pool's adapter manager on a spoke
  * on another chain than its hub, and that chain's `ProtocolGuardian.safe()` is
  * the zero address, so the manager would have no steward to act through.
@@ -591,4 +608,52 @@ export class AuthorizationFoldError extends CentrifugeError {
  */
 export class HubPolicyPreflightError extends CentrifugeError {
   override name = 'HubPolicyPreflightError'
+}
+
+/** A metadata entry that gives no leaf to a policy root check, and why. */
+export type PolicyRootUnknownLeaf = { workflowRef: string; reason: string }
+
+/**
+ * The leaves the pool metadata records for a strategist on one chain do not give the root that chain's OnchainPM
+ * enforces (`policy(strategist)`), so a policy write starting from them would re-sign leaves the chain does not
+ * enforce. Thrown, before anything is signed, by `pool.addToPolicy`, `pool.removeFromPolicy` and
+ * `pool.assertPolicyRootReproduces`.
+ *
+ * Right after a policy edit this is expected for a while: the metadata already lists the edit, but the root update
+ * crosses from the hub to the chain as a message and the chain keeps the old root until it lands. `policyUpdatedAt`
+ * is when the metadata says the policy was last edited. Wait for the update to land before resetting the root.
+ */
+export class PolicyRootMismatchError extends CentrifugeError {
+  override name = 'PolicyRootMismatchError'
+  /** The strategist whose root was checked. */
+  readonly strategist: HexString
+  /** The chain whose OnchainPM root was checked. */
+  readonly centrifugeId: number
+  /** The root the chain enforces now. `bytes32(0)` means the strategist has no policy there. */
+  readonly onchainRoot: HexString
+  /** The root the recorded leaves give. */
+  readonly recordedRoot: HexString
+  /** Entries on that chain that gave no leaf, and why. */
+  readonly unknownLeaves: PolicyRootUnknownLeaf[]
+  /** When the pool metadata says this strategist's policy was last edited, if it says. */
+  readonly policyUpdatedAt?: string
+  constructor(
+    message: string,
+    details: {
+      strategist: HexString
+      centrifugeId: number
+      onchainRoot: HexString
+      recordedRoot: HexString
+      unknownLeaves: PolicyRootUnknownLeaf[]
+      policyUpdatedAt?: string
+    }
+  ) {
+    super(message)
+    this.strategist = details.strategist
+    this.centrifugeId = details.centrifugeId
+    this.onchainRoot = details.onchainRoot
+    this.recordedRoot = details.recordedRoot
+    this.unknownLeaves = details.unknownLeaves
+    this.policyUpdatedAt = details.policyUpdatedAt
+  }
 }

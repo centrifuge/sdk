@@ -654,6 +654,36 @@ describe('guardRows', () => {
     expect(find(unread, 'owed')[0]!.message).to.match(/were not read/)
   })
 
+  it('refuses the hub onboard toward a spoke that lacks ramp accounting ids when no registration entry precedes it', () => {
+    const onboardHub = entry({
+      label: 'onboardHub',
+      operation: { name: 'onboardHub', args: { input: {} as any } },
+      concerns: HUB,
+      destinations: [SPOKE],
+      requiredSpokePhase: 'none',
+    })
+    const spokes = { [HUB]: spoke({ phase: 'none' }), [SPOKE]: spoke({ phase: 'offboarded' }) }
+    const pending = guardRows(
+      plan([onboardHub]),
+      0,
+      snapshot({ spokes, rampIdsPending: { [SPOKE]: 2 } }),
+      null,
+      () => 'none'
+    )
+    expect(find(pending, 'owed').map((r) => [r.ok, r.centrifugeId])).to.deep.equal([[false, SPOKE]])
+    expect(find(pending, 'owed')[0]!.message).to.match(/still lacks 2 ramp accounting id\(s\)/)
+    const unread = guardRows(plan([onboardHub]), 0, snapshot({ spokes }), null, () => 'none')
+    expect(find(unread, 'owed')[0]!.message).to.match(/were not read/)
+    const registered = guardRows(
+      plan([onboardHub]),
+      0,
+      snapshot({ spokes, rampIdsPending: { [SPOKE]: 0 } }),
+      null,
+      () => 'none'
+    )
+    expect(find(registered, 'owed')).to.deep.equal([])
+  })
+
   it('does not make entries toward different spokes wait on each other', () => {
     const toA = entry({
       label: 'relayFreeze A',

@@ -1423,7 +1423,7 @@ function batched(
     ),
     value: 0n,
     calls,
-    ...(ctx.protocolVersion === PROTOCOL_VERSION_V3_3 ? {} : { messages }),
+    messages,
   };
 }
 

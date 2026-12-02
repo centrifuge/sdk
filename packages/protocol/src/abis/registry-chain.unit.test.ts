@@ -1,3 +1,8 @@
+import { createHash } from "node:crypto";
+import {
+  cidFromRegistryUrl,
+  verifiedLayerFetcher,
+} from "@centrifuge/addressbook/pipeline";
 import { describe, expect, it, vi } from "vitest";
 import { parseAbi, type Abi } from "viem";
 import { RegistryLayerFetchError } from "../errors";
@@ -260,45 +265,126 @@ describe("isWithinRange", () => {
   });
 });
 
+function rawCid(bytes: Uint8Array): string {
+  const digest = createHash("sha256").update(bytes).digest();
+  const cid = Uint8Array.from([0x01, 0x55, 0x12, 0x20, ...digest]);
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  let bits = 0;
+  let value = 0;
+  let out = "b";
+  for (const byte of cid) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += alphabet[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += alphabet[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
 describe("createLayerFetcher", () => {
   const layer: RegistryLayer = { version: "v3.2.0", abis: {} };
+  const unused = () => null;
 
-  it("fetches the tip by URL and IPFS layers through the gateways in order", async () => {
-    const fetch = vi.fn(async (url: string | URL | Request) => {
-      if (String(url) === "https://registry.example") {
-        return new Response(JSON.stringify(layer));
+  it("takes a layer from the next gateway when one serves bytes that fail the check", async () => {
+    const fetchVerified = vi.fn(async (gateway: string, cid: string) => {
+      if (gateway === "https://gw-1/") {
+        throw new Error(`the bytes do not hash to ${cid}`);
       }
-      if (String(url).startsWith("https://gw-1/")) {
-        return new Response("rate limited", { status: 429 });
-      }
-      return new Response(JSON.stringify(layer));
+      return layer;
     });
     const fetchLayer = createLayerFetcher({
-      fetch: fetch as typeof globalThis.fetch,
+      fetchVerified,
+      cidOfUrl: unused,
       ipfsGateways: ["https://gw-1/", "https://gw-2/"],
     });
 
-    await expect(
-      fetchLayer({ url: "https://registry.example" }),
-    ).resolves.toEqual(layer);
-    await expect(fetchLayer({ ipfsHash: "cid" })).resolves.toEqual(layer);
-    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
-      "https://registry.example",
-      "https://gw-1/cid",
-      "https://gw-2/cid",
+    await expect(fetchLayer({ ipfsHash: "bafy-layer" })).resolves.toEqual(
+      layer,
+    );
+    expect(fetchVerified.mock.calls).toEqual([
+      ["https://gw-1/", "bafy-layer"],
+      ["https://gw-2/", "bafy-layer"],
     ]);
   });
 
-  it("throws RegistryLayerFetchError naming every failed gateway", async () => {
-    const fetch = vi.fn(async () => new Response("nope", { status: 403 }));
+  it("throws RegistryLayerFetchError naming every gateway when none serves the CID's bytes", async () => {
     const fetchLayer = createLayerFetcher({
-      fetch: fetch as typeof globalThis.fetch,
+      fetchVerified: async () => {
+        throw new Error("the bytes do not hash to the CID");
+      },
+      cidOfUrl: unused,
       ipfsGateways: ["https://gw-1/", "https://gw-2/"],
     });
 
-    const error = await fetchLayer({ ipfsHash: "cid" }).catch((e) => e);
+    const error = await fetchLayer({ ipfsHash: "bafy-layer" }).catch((e) => e);
     expect(error).toBeInstanceOf(RegistryLayerFetchError);
-    expect(error.failures).toHaveLength(2);
-    expect(error.message).toContain("https://gw-2/cid: HTTP 403");
+    expect(error.failures).toEqual([
+      "https://gw-1/bafy-layer: the bytes do not hash to the CID",
+      "https://gw-2/bafy-layer: the bytes do not hash to the CID",
+    ]);
+  });
+
+  it("checks a head given by URL against the CID the URL names", async () => {
+    const fetchVerified = vi.fn(async () => layer);
+    const fetchLayer = createLayerFetcher({
+      fetchVerified,
+      cidOfUrl: cidFromRegistryUrl,
+      ipfsGateways: ["https://gw-1/"],
+    });
+
+    const head = rawCid(new TextEncoder().encode("head"));
+    await fetchLayer({ url: `https://registry.example/ipfs/${head}` });
+
+    expect(fetchVerified).toHaveBeenCalledWith("https://gw-1/", head);
+  });
+
+  it("refuses a head given by a URL that names no CID, fetching nothing", async () => {
+    const fetchVerified = vi.fn(async () => layer);
+    const fetchLayer = createLayerFetcher({
+      fetchVerified,
+      cidOfUrl: cidFromRegistryUrl,
+      ipfsGateways: ["https://gw-1/"],
+    });
+
+    const error = await fetchLayer({
+      url: "https://registry.example/head.json",
+    }).catch((e) => e);
+    expect(error).toBeInstanceOf(RegistryLayerFetchError);
+    expect(error.message).toContain("names no CID");
+    expect(fetchVerified).not.toHaveBeenCalled();
+  });
+
+  it("with the address book's verifier, skips a gateway serving substituted bytes and uses the real ones", async () => {
+    const document = { ...layer, chains: {} };
+    const real = new TextEncoder().encode(JSON.stringify(document));
+    const substituted = new TextEncoder().encode(
+      JSON.stringify({ ...document, version: "v9.9.9" }),
+    );
+    const cid = rawCid(real);
+    const fetchBytes = vi.fn(async (url: string) =>
+      url.startsWith("https://gw-1/") ? substituted : real,
+    );
+    const fetchLayer = createLayerFetcher({
+      fetchVerified: (gateway, layerCid) =>
+        verifiedLayerFetcher(
+          gateway,
+          fetchBytes,
+        )(layerCid) as Promise<RegistryLayer>,
+      cidOfUrl: cidFromRegistryUrl,
+      ipfsGateways: ["https://gw-1/ipfs/", "https://gw-2/ipfs/"],
+    });
+
+    await expect(fetchLayer({ ipfsHash: cid })).resolves.toMatchObject({
+      version: "v3.2.0",
+    });
+    expect(fetchBytes.mock.calls.map(([url]) => url)).toEqual([
+      `https://gw-1/ipfs/${cid}`,
+      `https://gw-2/ipfs/${cid}`,
+    ]);
   });
 });

@@ -126,7 +126,7 @@
         "Hub.updateVault (deployAndLink)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "updateVault.link",
@@ -137,7 +137,7 @@
         "Hub.updateVault (link)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "updateVault.unlink",
@@ -148,7 +148,7 @@
         "Hub.updateVault (unlink)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0x0000000000000000000000000000000000000000)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "notifyShareClass",
@@ -156,7 +156,7 @@
       "data": "0xeee60ef2000000000000000000000000000000000000000000000000000100000000000100010000000000010001000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002ddd419ece02fb6571faa47ae5f4d80be499577bd00000000000000000000000000000000000000000000000000000000000000000000000000000000000000e000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006bcb240d3e1f1c4321ecaffdacb45691dc03be5d0000000000000000000000000000000000000000000000000000000000000000",
       "value": "0",
       "labels": ["Hub.notifyShareClass"],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "deployVault.async",
@@ -168,7 +168,7 @@
         "Hub.updateVault (deploy and link)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "deployVault.syncDepositLocal",
@@ -181,7 +181,7 @@
         "Hub.updateVault (deploy and link)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "deployVault.syncDepositRemote",
@@ -194,7 +194,7 @@
         "Hub.updateVault (deploy and link)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "updateVaults.linkAndUnlink",
@@ -207,7 +207,7 @@
         "Hub.updateVault (link)",
         "Hub.managerCall (ShareTokenRegistrar.SetVault 0xA4A7Bb3831958463b3FE3E27A6a160F764341953)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "depositHolding.wallet",
@@ -241,7 +241,7 @@
       "labels": [
         "Spoke.crosschainTransferShares (1000 shares to 0xA4A7Bb3831958463b3FE3E27A6a160F764341953 on network 1)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "updateBalanceSheetManagers",
@@ -252,7 +252,7 @@
         "Hub.updateManager (grant spoke to 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93 on network 2)",
         "Hub.updateManager (revoke spoke to 0xA4A7Bb3831958463b3FE3E27A6a160F764341953 on network 2)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "registerOnOffRamp.local",
@@ -263,7 +263,7 @@
         "Hub.updateManager (grant spoke to 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93 on network 1)",
         "Hub.managerCall (AccountingToken: grant 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93 mint rights)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "registerOnOffRamp.remote",
@@ -274,7 +274,7 @@
         "Hub.updateManager (grant spoke to 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93 on network 2)",
         "Hub.managerCall (AccountingToken: grant 0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93 mint rights)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "approveDeposits",
@@ -284,7 +284,7 @@
       "labels": [
         "Hub.managerCall (BatchRequestManager.approveDeposits (asset 10384593717069655257060992658440193, epoch 1))"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "approveRedeems",
@@ -294,7 +294,7 @@
       "labels": [
         "Hub.managerCall (BatchRequestManager.approveRedeems (asset 10384593717069655257060992658440193, epoch 1))"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "issueShares",
@@ -305,7 +305,7 @@
         "Hub.managerCall (BatchRequestManager.issueShares (asset 10384593717069655257060992658440193, epoch 1))",
         "Hub.managerCall (BatchRequestManager.issueShares (asset 10384593717069655257060992658440193, epoch 2))"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "notifyOrderClaims.deposit",
@@ -315,7 +315,7 @@
       "labels": [
         "BatchRequestManager.notifyDeposit (asset 10384593717069655257060992658440193, 7)"
       ],
-      "hasMessages": false
+      "hasMessages": true
     },
     {
       "name": "revokeShares",
@@ -325,7 +325,7 @@
       "labels": [
         "Hub.managerCall (BatchRequestManager.revokeShares (asset 10384593717069655257060992658440193, epoch 3))"
       ],
-      "hasMessages": false
+      "hasMessages": true
     }
   ]
 }

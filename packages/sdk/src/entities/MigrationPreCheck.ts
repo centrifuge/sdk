@@ -135,6 +135,7 @@ export const PRECHECK_CODES = [
   'spoke.escrow.foreign.admitsUnknown',
   'spoke.escrow.foreign.noHook',
   'spoke.escrow.foreign.notOursRefuses',
+  'spoke.escrow.foreign.probeFailed',
   'spoke.escrow.foreign.refusesUnknown',
   'spoke.escrow.ownShares',
   'spoke.escrow.reservations',
@@ -175,8 +176,11 @@ export const PRECHECK_CODES = [
   'spoke.managers.balanceSheetGap',
   'spoke.managers.gatewayGap',
   'spoke.managers.gatewaySweep',
+  'spoke.managers.gatewaySweepAfterDeploy',
+  'spoke.managers.gatewaySweepDeployUnchecked',
   'spoke.managers.gatewaySweepEmpty',
   'spoke.managers.liveGatewayManager',
+  'spoke.managers.liveGatewayManagerNotInOffboard',
   'spoke.managers.summary',
   'spoke.pointer.arm',
   'spoke.pointer.frozen',
@@ -464,6 +468,7 @@ export const PRECHECK_ABI = parseAbi([
   'function vaultDetails(address vault) view returns (uint128 assetId, address asset, uint256 tokenId, bool isLinked)',
   'event UpdateManager(uint64 indexed poolId, address indexed who, bool canManage)',
   'event Rely(address indexed user)',
+  'error ShareTokenDoesNotExist()',
 ])
 
 const HUB_ASSET_DECIMALS_ABI = parseAbi(['function decimals(uint128 assetId) view returns (uint8)'])
@@ -491,6 +496,8 @@ const PROBE_FROM = '0x1111111111111111111111111111111111111111' as HexString
 const PROBE_TO = '0x2222222222222222222222222222222222222222' as HexString
 const LIVE_GATEWAY_MANAGER =
   'a live v3.2 Gateway manager can lift the M2b outgoing block; AS26 expected none fleet-wide. The offboard removes the role and does not carry it to v3.3: the pool admins re-grant it after activation if they want it'
+const SWEEP_ONLY_GATEWAY_MANAGER =
+  'a live v3.2 Gateway manager can lift the M2b outgoing block; AS26 expected none fleet-wide. Only the log sweep finds it: it is not in the offboard input, so the offboard leaves the role in place; revoke it on v3.2 first'
 const PRICE_KINDS = ['NotifyPricePoolPerShare', 'NotifyPricePoolPerAsset']
 
 /** The parked v3.2 share transfers the migration ignores (AS39), by pool, lane and hash; read 2026-10-22. */
@@ -1014,7 +1021,13 @@ export class MigrationPreCheck {
     return { ours: false, kind: 0 }
   }
 
-  private async hookAllows(site: PreCheckSite, hook: HexString, from: HexString, to: HexString): Promise<boolean> {
+  /** `null` when the hook does not answer (a revert or an unreadable call), which says nothing about a transfer. */
+  private async hookAnswer(
+    site: PreCheckSite,
+    hook: HexString,
+    from: HexString,
+    to: HexString
+  ): Promise<boolean | null> {
     const [result] = await this.read(site, [
       this.call(hook, 'checkERC20Transfer', [
         from,
@@ -1023,7 +1036,11 @@ export class MigrationPreCheck {
         { from: '0x00000000000000000000000000000000', to: '0x00000000000000000000000000000000' },
       ]),
     ])
-    return result!.status === 'success' && result!.result === true
+    return result!.status === 'success' ? result!.result === true : null
+  }
+
+  private async hookAllows(site: PreCheckSite, hook: HexString, from: HexString, to: HexString): Promise<boolean> {
+    return (await this.hookAnswer(site, hook, from, to)) === true
   }
 
   /** Three `checkERC20Transfer` probes from a non-member: plain transfer, to the redeem sentinel, to zero. */
@@ -2235,7 +2252,7 @@ export class MigrationPreCheck {
     const { scIds, tokens } = await this.spokeClasses(site, hubCount)
     await this.spokeHooks(site, scIds, tokens)
     const candidates = await this.candidates.spoke(cid, scIds)
-    const vaults = await this.spokeVaults(site, candidates)
+    const vaults = await this.spokeVaults(site, scIds, candidates)
     await this.spokeClaimables(site, scIds, vaults)
     const { assetIds, assets } = await this.spokeEscrow(site, scIds)
     await this.spokeForeignShareTokens(site, scIds, tokens, assets)
@@ -2390,10 +2407,15 @@ export class MigrationPreCheck {
     )
   }
 
-  private async spokeVaults(site: PreCheckSite, candidates: MigrationSpokeCandidates): Promise<MigrationLiveVault[]> {
+  private async spokeVaults(
+    site: PreCheckSite,
+    scIds: readonly ShareClassId[],
+    candidates: MigrationSpokeCandidates
+  ): Promise<MigrationLiveVault[]> {
     const section = 'spoke.vaults'
     const cid = site.centrifugeId
-    const { vaults, unknown } = await site.inputs.liveVaults(this.poolId, unique(candidates.vaults))
+    const linked = await site.inputs.linkedVaultsOnChain(this.poolId, scIds)
+    const { vaults, unknown } = await site.inputs.liveVaults(this.poolId, unique([...candidates.vaults, ...linked]))
     const registry = site.v33?.spokeRegistry ?? null
     const links = registry
       ? await this.read(
@@ -2691,7 +2713,8 @@ export class MigrationPreCheck {
     const hubCount = this.hub ? await this.classCount(this.hub) : 0
     const { scIds } = await site.inputs.spokeClasses(this.poolId, hubCount)
     const candidates = await this.candidates.spoke(centrifugeId, scIds)
-    const { vaults } = await site.inputs.liveVaults(this.poolId, unique(candidates.vaults))
+    const linked = await site.inputs.linkedVaultsOnChain(this.poolId, scIds)
+    const { vaults } = await site.inputs.liveVaults(this.poolId, unique([...candidates.vaults, ...linked]))
     const { states, gaps } = await this.claimableStates(site, scIds, vaults)
     const items = states.flatMap((state): MigrationClaimable[] => {
       const base = {
@@ -3004,12 +3027,26 @@ export class MigrationPreCheck {
       )
       return
     }
-    if (await this.hookAllows(site, hook, escrow, UNKNOWN_TARGET)) {
+    const answer = await this.hookAnswer(site, hook, escrow, UNKNOWN_TARGET)
+    if (answer === true) {
       this.note(
         'spoke.escrow.foreign.admitsUnknown',
         section,
         cid,
         `${label}, and its hook ${hook} admits an unknown target`
+      )
+      return
+    }
+    if (answer === null) {
+      this.row(
+        'spoke.escrow.foreign.probeFailed',
+        'warn',
+        section,
+        'offboard',
+        cid,
+        'chain',
+        `${label}, hook ${hook}`,
+        "its checkERC20Transfer did not answer (it reverted or could not be read), so the probe says nothing about whether the hook admits the move: whether RotateAssets moves it is measured by walking the rotation on a fork"
       )
       return
     }
@@ -3603,11 +3640,36 @@ export class MigrationPreCheck {
     return bs
   }
 
-  /** Every `UpdateManager(poolId, who, _)` the v3.2 Gateway ever emitted for this pool, each `who` re-read now. */
-  private async gatewayManagerSweep(site: PreCheckSite, known: readonly HexString[]) {
+  private async gatewayManagerSweep(site: PreCheckSite, offboardInput: readonly HexString[]) {
     const section = 'spoke.managers'
     const cid = site.centrifugeId
     const fromBlock = this.options.gatewayLogsFromBlock!
+    // The code read at an old block needs an archive RPC; the sweep itself reads only logs.
+    const deployedBefore =
+      fromBlock === 0n ? false : await site.reader.hasCode(site.v32.gateway, fromBlock - 1n).catch(() => undefined)
+    if (deployedBefore === undefined) {
+      this.row(
+        'spoke.managers.gatewaySweepDeployUnchecked',
+        'gap',
+        section,
+        'offboard',
+        cid,
+        'logs',
+        'gateway managers',
+        `the v3.2 Gateway ${site.v32.gateway} deployment block could not be checked against gatewayLogsFromBlock ${fromBlock} (reading code at block ${fromBlock - 1n} failed; the RPC may not be an archive node), so the sweep may miss a manager set before it; use an archive RPC or sweep from the deployment block or earlier`
+      )
+    } else if (deployedBefore) {
+      this.row(
+        'spoke.managers.gatewaySweepAfterDeploy',
+        'gap',
+        section,
+        'offboard',
+        cid,
+        'logs',
+        'gateway managers',
+        `gatewayLogsFromBlock ${fromBlock} is after the v3.2 Gateway ${site.v32.gateway} was deployed, so the sweep misses a manager set before it; sweep from the deployment block or earlier`
+      )
+    }
     const poolTopic = `0x${this.poolId.raw.toString(16).padStart(64, '0')}` as HexString
     const [logs, control] = await Promise.all([
       site.reader.logs({
@@ -3624,16 +3686,16 @@ export class MigrationPreCheck {
     )
     const live = who.length === 0 ? [] : await site.inputs.liveManagers(this.poolId, site.v32.gateway, who)
     for (const manager of live) {
-      if (includes(known, manager)) continue
+      if (includes(offboardInput, manager)) continue
       this.row(
-        'spoke.managers.liveGatewayManager',
+        'spoke.managers.liveGatewayManagerNotInOffboard',
         'warn',
         section,
         'offboard',
         cid,
         'logs',
         `gateway manager (log sweep) ${manager}`,
-        LIVE_GATEWAY_MANAGER
+        SWEEP_ONLY_GATEWAY_MANAGER
       )
     }
     if (logs.length === 0 && control.length === 0) {
