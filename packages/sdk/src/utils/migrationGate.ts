@@ -109,12 +109,12 @@ export function spokeGateStateOf(
       maxReservesRestored: true,
     })
   }
-  if (spoke.state !== null) return spoke.state
   if (spoke.facadeReadError !== null) {
     return {
       reason: `its migration facade on centrifugeId ${centrifugeId} could not be read: ${spoke.facadeReadError}`,
     }
   }
+  if (spoke.state !== null) return spoke.state
   return HISTORY_DISAGREES
 }
 

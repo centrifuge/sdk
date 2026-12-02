@@ -1,4 +1,5 @@
 import { catchError, defer, firstValueFrom, map, of, timeout } from 'rxjs'
+import { PROTOCOL_VERSION_V3_2 } from '@centrifuge/protocol'
 import type { Centrifuge } from '../Centrifuge.js'
 import type { CentrifugeId } from '../utils/types.js'
 import { hubSpokeRecordOf } from './migrationInputsRead.js'
@@ -28,7 +29,9 @@ export const SPOKE_READ_TIMEOUT_MS = 5_000
  * The chains a pool's migration can touch, from every source that names one: the chain directory, the
  * v3.2 hub's `hubRequestManager` record and the migration's own spokes, each confirmed on its chain. A
  * chain whose activity read fails or times out is named `unreadable` rather than dropped: a spoke the
- * plan cannot see cannot be armed, and cannot be left out of the hub onboard either.
+ * plan cannot see cannot be armed, and cannot be left out of the hub onboard either. A chain only the
+ * directory names, where the registry deploys neither v3.2 nor the pool's version, cannot hold the pool
+ * and is left out.
  * @internal
  */
 export async function migrationSpokeCandidates(
@@ -37,12 +40,13 @@ export async function migrationSpokeCandidates(
   migrationSpokes: readonly CentrifugeId[] = [],
   timeoutMs = SPOKE_READ_TIMEOUT_MS
 ): Promise<MigrationSpokeCandidates> {
-  const [networks, record] = await Promise.all([
+  const [networks, record, canHoldPool] = await Promise.all([
     firstValueFrom(pool.networks()),
     hubSpokeRecordOf(root, pool.id).then(
       (ids) => ({ ids, error: null as string | null }),
       (error: unknown) => ({ ids: [] as CentrifugeId[], error: describe(error) })
     ),
+    chainsThatCanHold(root, pool),
   ])
   const sources = new Map<CentrifugeId, Set<MigrationSpokeSource>>()
   const name = (centrifugeId: CentrifugeId, source: MigrationSpokeSource) => {
@@ -55,6 +59,7 @@ export async function migrationSpokeCandidates(
   migrationSpokes.forEach((centrifugeId) => name(centrifugeId, 'migration'))
   const spokes = await Promise.all(
     [...sources.entries()]
+      .filter(([centrifugeId, named]) => canHoldPool(centrifugeId) || [...named].some((source) => source !== 'chain'))
       .sort(([a], [b]) => a - b)
       .map(async ([centrifugeId, named]): Promise<MigrationSpokeCandidate> => {
         const network =
@@ -76,6 +81,22 @@ export async function migrationSpokeCandidates(
       })
   )
   return { spokes, hubRecordError: record.error }
+}
+
+async function chainsThatCanHold(root: Centrifuge, pool: Pool): Promise<(centrifugeId: CentrifugeId) => boolean> {
+  const everyChain = () => true
+  const [version, book] = await Promise.all([
+    firstValueFrom(root.protocolContext(pool.id)).then(
+      (context) => context.protocolVersion,
+      () => null
+    ),
+    root._addressBook().catch(() => null),
+  ])
+  if (version === null || book === null) return everyChain
+  return (centrifugeId) => {
+    const deployed = book.registry.versionsForChain(root.config.environment, centrifugeId)
+    return deployed.includes(PROTOCOL_VERSION_V3_2) || deployed.includes(version)
+  }
 }
 
 /** The spokes a plan walks: the active candidates. */

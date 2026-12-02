@@ -45,7 +45,7 @@ export interface FoldRegistryAbisOptions {
    * first layer reached on the walk down, the newest, wins; `tieBreak` does not apply.
    */
   readonly olderLayerFallback?: boolean;
-  readonly fetchLayer?: FetchRegistryLayer;
+  readonly fetchLayer: FetchRegistryLayer;
   readonly maxDepth?: number;
 }
 
@@ -79,38 +79,35 @@ export const DEFAULT_IPFS_GATEWAYS: readonly string[] = [
 
 const DEFAULT_CHAIN_DEPTH = 25;
 
+export type FetchVerifiedLayer = (
+  gateway: string,
+  cid: string,
+) => Promise<RegistryLayer>;
+
 export interface CreateLayerFetcherOptions {
-  readonly fetch?: typeof globalThis.fetch;
+  readonly fetchVerified: FetchVerifiedLayer;
+  readonly cidOfUrl: (url: string) => string | null;
   readonly ipfsGateways?: readonly string[];
-  readonly timeoutMs?: number;
 }
 
 export function createLayerFetcher({
-  fetch = globalThis.fetch,
+  fetchVerified,
+  cidOfUrl,
   ipfsGateways = DEFAULT_IPFS_GATEWAYS,
-  timeoutMs = 20_000,
-}: CreateLayerFetcherOptions = {}): FetchRegistryLayer {
-  const fetchJson = async (url: string): Promise<RegistryLayer> => {
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-    return (await response.json()) as RegistryLayer;
-  };
-
+}: CreateLayerFetcherOptions): FetchRegistryLayer {
   return async (ref) => {
-    const urls =
-      "url" in ref
-        ? [ref.url]
-        : ipfsGateways.map((gateway) => `${gateway}${ref.ipfsHash}`);
+    const cid = "url" in ref ? cidOfUrl(ref.url) : ref.ipfsHash;
+    if (cid === null) {
+      throw new RegistryLayerFetchError(ref, [
+        "the URL names no CID, so the layer's bytes cannot be checked",
+      ]);
+    }
     const failures: string[] = [];
-    for (const url of urls) {
+    for (const gateway of ipfsGateways) {
       try {
-        return await fetchJson(url);
+        return await fetchVerified(gateway, cid);
       } catch (error) {
-        failures.push(`${url}: ${(error as Error).message}`);
+        failures.push(`${gateway}${cid}: ${(error as Error).message}`);
       }
     }
     throw new RegistryLayerFetchError(ref, failures);
@@ -184,7 +181,7 @@ export async function foldRegistryAbis({
   versionRange,
   tieBreak = "oldest",
   olderLayerFallback = false,
-  fetchLayer = createLayerFetcher(),
+  fetchLayer,
   maxDepth = DEFAULT_CHAIN_DEPTH,
 }: FoldRegistryAbisOptions): Promise<FoldedRegistryAbis> {
   const from = parseSemver(versionRange.from);

@@ -1,4 +1,5 @@
 import {
+  adi,
   arbitrum,
   arbitrumSepolia,
   arc as arcWithoutDefaultRpc,
@@ -8,11 +9,15 @@ import {
   bsc,
   bscTestnet,
   hyperEvm,
-  hyperliquidEvmTestnet,
+  hyperliquidEvmTestnet as hyperliquidEvmTestnetWithoutMulticall,
+  linea,
+  lineaSepolia,
   mainnet,
   monad,
   optimism,
   plumeMainnet,
+  robinhood,
+  robinhoodTestnet,
   sepolia,
   xLayer,
 } from 'viem/chains'
@@ -25,6 +30,14 @@ export const arc = defineChain({
   rpcUrls: { ...arcWithoutDefaultRpc.rpcUrls, default: { http: ['https://rpc.mainnet.arc.io'] } },
   // Preinstalled at genesis, so there is no deployment block. Without it viem cannot batch reads.
   contracts: { ...arcWithoutDefaultRpc.contracts, multicall3: { address: '0xcA11bde05977b3631167028862bE2a173976CA11' } },
+})
+
+export const hyperliquidEvmTestnet = defineChain({
+  ...hyperliquidEvmTestnetWithoutMulticall,
+  contracts: {
+    ...hyperliquidEvmTestnetWithoutMulticall.contracts,
+    multicall3: { address: '0xcA11bde05977b3631167028862bE2a173976CA11' },
+  },
 })
 
 export const pharos = defineChain({
@@ -51,8 +64,18 @@ export const pharos = defineChain({
   },
 })
 
+export const adiTestnet = defineChain({
+  id: 99999,
+  name: 'ADI Testnet',
+  nativeCurrency: adi.nativeCurrency,
+  rpcUrls: { default: { http: [] } },
+  testnet: true,
+})
+
 // TODO: convert to use the indexer to avoid hard coding
 export const chains = [
+  adi,
+  adiTestnet,
   arbitrum,
   arbitrumSepolia,
   arc,
@@ -63,11 +86,15 @@ export const chains = [
   bscTestnet,
   hyperEvm,
   hyperliquidEvmTestnet,
+  linea,
+  lineaSepolia,
   mainnet,
   monad,
   optimism,
   pharos,
   plumeMainnet,
+  robinhood,
+  robinhoodTestnet,
   sepolia,
   xLayer,
 ]

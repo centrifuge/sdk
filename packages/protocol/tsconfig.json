@@ -14,6 +14,9 @@
       ],
       "@centrifuge/addressbook/abis": [
         "./node_modules/@centrifuge/addressbook/dist/src/abis.d.ts"
+      ],
+      "@centrifuge/addressbook/pipeline": [
+        "./node_modules/@centrifuge/addressbook/dist/src/pipeline.d.ts"
       ]
     }
   },

@@ -20,7 +20,12 @@ import {
   ABI_SOURCE_V3_2,
   GENERATED_ABIS_V3_2,
 } from "@centrifuge/addressbook/abis";
-import { DEFAULT_IPFS_GATEWAY } from "@centrifuge/addressbook/pipeline";
+import {
+  cidFromRegistryUrl,
+  DEFAULT_IPFS_GATEWAY,
+  httpFetchBytes,
+  verifiedLayerFetcher,
+} from "@centrifuge/addressbook/pipeline";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -41,12 +46,16 @@ async function main() {
   // The package's set is a superset; only the ABIs this package uses can drift.
   const contracts = usedAbiNames(GENERATED_ABIS_V3_2, USED_ABIS_V3_2);
   const head = bookHeadRef(addressBook.networks[ABI_SOURCE_V3_2.network]);
+  const fetchBytes = httpFetchBytes();
   const folded = await foldRegistryAbis({
     head,
     contracts,
     versionRange: VERSION_RANGE,
     // The gateway the address book was built from first, as the package does.
     fetchLayer: createLayerFetcher({
+      fetchVerified: (gateway, cid) =>
+        verifiedLayerFetcher(gateway, fetchBytes)(cid),
+      cidOfUrl: cidFromRegistryUrl,
       ipfsGateways: [`${DEFAULT_IPFS_GATEWAY}/`, ...DEFAULT_IPFS_GATEWAYS],
     }),
   });

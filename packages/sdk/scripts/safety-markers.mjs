@@ -37,6 +37,13 @@ export const BACKEND_ONLY_MARKERS = [
  */
 export const SECRET_MARKERS = [
   { pattern: /\bAKIA[0-9A-Z]{16}\b/, what: 'an AWS access key id' },
+  { pattern: /\bASIA[0-9A-Z]{16}\b/, what: 'a temporary AWS access key id' },
+  // STS session tokens are base64 of a binary header whose first byte varies, so only characters 3 on
+  // are fixed. The body may be URL-encoded, as in a presigned URL. A bare `aws_session_token` is a name.
+  {
+    pattern: /[A-Za-z0-9+/]{2}o(?:Jb3JpZ2lu|GZXIvYXdz|DYXdz)(?:[A-Za-z0-9+/]|%2[BFbf]){100,}/,
+    what: 'an AWS session token',
+  },
   { pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/, what: 'a private key' },
   // Classic, OAuth, user-to-server, server-to-server (Actions and App) and refresh tokens share one shape.
   { pattern: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/, what: 'a GitHub token' },

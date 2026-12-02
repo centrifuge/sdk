@@ -12,6 +12,7 @@ import {
   UnknownProtocolVersionError,
   UnsupportedForProtocolVersionError,
 } from "../errors";
+import { MessageType, MessageTypeV3_3, messageV3_3 } from "../messages";
 import { PROTOCOL_VERSION_V3_2, type ProtocolContext } from "../types";
 import fixtures from "./__fixtures__/v3_3-builders.fixtures.json";
 import {
@@ -25,6 +26,7 @@ import {
   decodeManagerCalls,
   encodeBatchCalldata,
   encodeAdapterFailoverStewardPayload,
+  encodeBaseTransferHookPayload,
   encodeBatchRequestManagerPayload,
   encodeOnchainPMPolicyPayload,
   encodeOnOffRampPayload,
@@ -47,6 +49,10 @@ const REFUND = "0x6Bcb240d3e1f1C4321ECAFFDacB45691DC03bE5D";
 const WHO = "0x19f46D8130e610C6C0f0116EA40Fb781dEFaDE93";
 const OTHER = "0xA4A7Bb3831958463b3FE3E27A6a160F764341953";
 const PRICE = "1000000000000000000";
+const managerCallFromHub = messageV3_3(
+  MessageTypeV3_3.ManagerCallFromHub,
+  POOL_ID,
+);
 
 const hub = resolveV3_3TestContext();
 const spoke = resolveV3_3TestContext(POOL_ID, V3_3_SPOKE_CENTRIFUGE_ID);
@@ -433,6 +439,48 @@ describe("fromHub payload encoders match the targets' decode layouts", () => {
         }),
       ),
     ).toEqual([2, SC_ID, WHO, false]);
+  });
+
+  it("BaseTransferHook UpdateHookManager: (bytes16 scId, uint8 kind, bytes32 manager, bool canManage)", () => {
+    const layout = [
+      { type: "bytes16" },
+      { type: "uint8" },
+      { type: "bytes32" },
+      { type: "bool" },
+    ] as const;
+    expect(
+      decodeAbiParameters(
+        layout,
+        encodeBaseTransferHookPayload({
+          kind: "updateHookManager",
+          scId: SC_ID,
+          manager: WHO,
+          canManage: true,
+        }),
+      ),
+    ).toEqual([SC_ID, 0, bytes32(WHO), true]);
+    expect(
+      decodeAbiParameters(
+        layout,
+        encodeBaseTransferHookPayload({
+          kind: "updateHookManager",
+          scId: SC_ID,
+          manager: WHO,
+          canManage: false,
+        }),
+      ),
+    ).toEqual([SC_ID, 0, bytes32(WHO), false]);
+  });
+
+  it("BaseTransferHook UpdateHookManager refuses a manager that is not an address", () => {
+    expect(() =>
+      encodeBaseTransferHookPayload({
+        kind: "updateHookManager",
+        scId: SC_ID,
+        manager: "0x1234",
+        canManage: true,
+      }),
+    ).toThrow(BuilderArgumentMismatchError);
   });
 
   it("OnOffRamp: (uint8 kind, ...) with no share class", () => {
@@ -845,7 +893,14 @@ describe("version-shaped Hub calls", () => {
         setVault.args?.[3] as `0x${string}`,
       ),
     ).toEqual([1, SC_ID, BigInt(SPOKE_ASSET_ID), WHO]);
-    expect(built.messages).toBeUndefined();
+    expect(built.messages).toEqual({
+      [V3_3_SPOKE_CENTRIFUGE_ID]: [
+        managerCallFromHub,
+        { type: MessageType.NotifyPricePoolPerAsset, poolId: POOL_ID },
+        { type: MessageType.UpdateVault, poolId: POOL_ID, subtype: 0 },
+        managerCallFromHub,
+      ],
+    });
     expect(() =>
       builders.deployVault(hub, {
         poolId: POOL_ID,
@@ -1158,7 +1213,11 @@ describe("orders on 3.3", () => {
       BigInt(PRICE),
       REFUND,
     ]);
-    expect(built.messages).toBeUndefined();
+    expect(built.messages).toEqual({
+      [V3_3_SPOKE_CENTRIFUGE_ID]: [
+        { type: MessageType.RequestCallback, poolId: POOL_ID },
+      ],
+    });
   });
 
   it("issueShares refuses an inline notify and notifyOrderClaims keys by request id", () => {

@@ -41,6 +41,7 @@ import type {
   Vault,
   WhitelistedInvestor,
 } from "./types";
+import { fitsUint64 } from "./uint64";
 
 // Every param schema is .strict(): an unknown key is a caller typo and must
 // reject loudly instead of being silently dropped (a misspelled filter would
@@ -68,7 +69,8 @@ const poolIdParam = z
   .regex(
     /^(0|[1-9]\d*)$/,
     "poolId must be a canonical uint64 decimal string (no leading zeros)",
-  );
+  )
+  .refine(fitsUint64, "poolId must fit in uint64");
 
 /**
  * Centrifuge network id as chain tables carry it, as a CANONICAL decimal
@@ -531,6 +533,7 @@ export const catalogue = {
     "basinRedeemRequests",
     z
       .object({
+        poolId: poolIdParam,
         basinAddress: addressParam,
         /**
          * Narrow to one redeemer. Optional because the endpoint's tenancy
@@ -558,7 +561,11 @@ export const catalogue = {
   basinRedeemOrder: defineQuery<BasinLinkedRedeemOrder | null>()(
     "basinRedeemOrder",
     z
-      .object({ basinAddress: addressParam, requestId: z.string().min(1) })
+      .object({
+        poolId: poolIdParam,
+        basinAddress: addressParam,
+        requestId: z.string().min(1),
+      })
       .strict(),
   ),
 

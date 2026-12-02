@@ -13,6 +13,7 @@ import type {
   EpochRedeemOrderRow,
   HoldingEscrowRow,
   HubPolicyRow,
+  HubTokenSnapshotPriceRow,
   InvestOrderRow,
   InvestOrderState,
   InvestorPortfolioSources,
@@ -37,6 +38,7 @@ import type {
   VaultRow,
   WhitelistedInvestorsPage,
 } from "./sdk-types";
+import { fitsUint64 } from "./uint64";
 
 // Every param schema is .strict(): an unknown key is a caller typo and must
 // reject loudly rather than silently widening a read.
@@ -60,7 +62,8 @@ const poolId = z
   .regex(
     /^(0|[1-9]\d*)$/,
     "poolId must be a canonical uint64 decimal string (no leading zeros)",
-  );
+  )
+  .refine(fitsUint64, "poolId must fit in uint64");
 
 /** Share-class / token id: bytes16 hex. */
 const tokenId = z
@@ -551,6 +554,27 @@ export const sdkCatalogue = {
   ),
 
   /**
+   * Every hub `token_snapshot` row of one share class whose `timestamp` lies
+   * in `from`..`to` (both inclusive, either optional), oldest first, as
+   * `timestamp`, `trigger`, `triggerBlockTimestamp`, `tokenPrice` and
+   * `tokenPriceComputedAt`.
+   *
+   * No `trigger` filter: it is not a filterable column on public-api, so the
+   * caller keeps the rows of the trigger it wants. `public-api`-only, like
+   * `shareYieldsReport`'s range.
+   */
+  sharePriceUpdates: defineQuery<HubTokenSnapshotPriceRow[]>()(
+    "sharePriceUpdates",
+    z
+      .object({
+        tokenId,
+        from: isoDateTime.optional(),
+        to: isoDateTime.optional(),
+      })
+      .strict(),
+  ),
+
+  /**
    * One Basin's debt position, or null when nothing has touched it yet.
    *
    * Null rather than an error: a basin with no projected debt is a real
@@ -567,6 +591,7 @@ export const sdkCatalogue = {
     "basinDebt",
     z
       .object({
+        poolId,
         chainId: basinChainId,
         basinAddress: address,
         tokenId: basinTokenId,
@@ -586,6 +611,7 @@ export const sdkCatalogue = {
     "basinDebtChanges",
     z
       .object({
+        poolId,
         chainId: basinChainId,
         basinAddress: address,
         tokenId: basinTokenId,
@@ -604,6 +630,7 @@ export const sdkCatalogue = {
     "basinFees",
     z
       .object({
+        poolId,
         chainId: basinChainId,
         basinAddress: address,
         tokenId: basinTokenId,
@@ -622,6 +649,7 @@ export const sdkCatalogue = {
     "basinSwaps",
     z
       .object({
+        poolId,
         chainId: basinChainId,
         basinAddress: address,
         tokenId: basinTokenId,
@@ -649,7 +677,10 @@ export const sdkCatalogue = {
     "basinRedeemRequests",
     z
       .object({
+        poolId,
+        chainId: basinChainId,
         basinAddress: address,
+        tokenId: basinTokenId,
         redeemer: address.optional(),
         requestId: z.string().optional(),
         limit: basinLedgerLimit,

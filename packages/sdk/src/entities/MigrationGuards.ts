@@ -331,6 +331,21 @@ export function guardRows(
       if (satisfied === true) continue
       row('owed', false, destination, 'chain', spokeOf(destination)?.block ?? null, why)
     }
+    if (name !== 'onboardHub' || destination === hub) continue
+    if (plan.entries.slice(0, index).some((earlier) => earlier.operation === null && earlier.executeOn === destination))
+      continue
+    const pending = snapshot.rampIdsPending[destination]
+    if (pending === 0) continue
+    row(
+      'owed',
+      false,
+      destination,
+      'chain',
+      spokeOf(destination)?.block ?? null,
+      pending === undefined
+        ? `${at} sends toward cid ${destination}, whose ramp accounting-id registrations were not read`
+        : `${at} sends toward cid ${destination}, whose v3.3 Spoke still lacks ${pending} ramp accounting id(s): register them there first, or SetupRamps parks`
+    )
   }
 
   // A relay of the same step toward the spoke that has not landed yet: a second copy would be the same step again

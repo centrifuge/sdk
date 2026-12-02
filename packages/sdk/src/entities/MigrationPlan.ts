@@ -910,7 +910,6 @@ export class MigrationPlanner {
     if (this.armsLanded) return false
     const armed = await this.driver.armedSpokes()
     for (const other of armed) {
-      if (!this.cfg.spokeCentrifugeIds.includes(other)) continue
       if ((await this.spokePhase(other)) !== 'none') continue
       this.stopSpoke(
         'relayFreeze',
@@ -972,7 +971,7 @@ export class MigrationPlanner {
   private async stopsOnUnfrozenSpoke(cid: CentrifugeId): Promise<boolean> {
     if (await this.driver.offboardStarted(cid)) return false
     for (const other of await this.driver.armedSpokes()) {
-      if (other === cid || !this.cfg.spokeCentrifugeIds.includes(other)) continue
+      if (other === cid) continue
       const phase = await this.spokePhase(other)
       if (phase === 'offboarded' || phase === 'onboarded') continue
       const hubGeneration = await this.freezeGeneration(other)
@@ -1089,6 +1088,15 @@ export class MigrationPlanner {
       this.skip('onboardHub', hub, 'not every armed spoke reached Offboarded')
       return
     }
+    const stopped = armed.filter((cid) => this.stopped.has(cid))
+    if (stopped.length > 0) {
+      this.skip(
+        'onboardHub',
+        hub,
+        `${stopped.map((cid) => `cid ${cid}`).join(', ')} stopped on an earlier step: onboarding the hub now would leave the spoke onboard to fail after it, with no way back to v3.2`
+      )
+      return
+    }
     for (const cid of armed) {
       const hubGeneration = await this.freezeGeneration(cid)
       const spokeGeneration = await this.frozenGeneration(cid)
@@ -1102,7 +1110,7 @@ export class MigrationPlanner {
     }
     const input = {
       ...(await this.driver.onboardHubInput(armed)),
-      noV32Spokes: this.cfg.spokeCentrifugeIds.length === 0,
+      noV32Spokes: armed.length === 0 && this.cfg.spokeCentrifugeIds.length === 0,
     }
     await this.run1(
       this.call(

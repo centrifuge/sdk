@@ -4,7 +4,14 @@ import { firstValueFrom, isObservable, of, Subject, throwError, type Observable 
 import sinon from 'sinon'
 import type { PoolMigrationRow } from '@centrifuge/queries/core'
 import { Centrifuge } from '../Centrifuge.js'
-import { BaseError, ContractFunctionRevertedError, encodeFunctionData, zeroAddress, type Abi } from 'viem'
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  encodeErrorResult,
+  encodeFunctionData,
+  zeroAddress,
+  type Abi,
+} from 'viem'
 import type { HexString } from '../types/index.js'
 import { AssetId, PoolId, ShareClassId, type CentrifugeId } from '../utils/types.js'
 import { MigrationInputsDerivation, MigrationInputsReadError, type MigrationInputsReader } from './MigrationInputs.js'
@@ -80,10 +87,17 @@ class Fail {}
 
 type Script = (address: HexString, functionName: string, args: readonly unknown[]) => unknown
 
-function revertError(errorName: string) {
-  const inner = new ContractFunctionRevertedError({ abi: [], functionName: 'x' })
-  ;(inner as any).data = { errorName }
-  return new BaseError('reverted', { cause: inner })
+type AbiError = Extract<Abi[number], { type: 'error' }>
+
+const KNOWN_ERRORS = Object.values(ABIS_V3_2).flatMap((abi) =>
+  (abi as Abi).filter((item): item is AbiError => item.type === 'error')
+)
+
+function revertError(errorName: string, abi: Abi, functionName: string) {
+  const error = KNOWN_ERRORS.find((item) => item.name === errorName && item.inputs.length === 0)
+  if (!error) throw new Error(`no zero-argument error ${errorName} in the v3.2 ABIs`)
+  const data = encodeErrorResult({ abi: [error], errorName })
+  return new BaseError('reverted', { cause: new ContractFunctionRevertedError({ abi, data, functionName }) })
 }
 
 const same = (a: HexString, b: HexString) => a.toLowerCase() === b.toLowerCase()
@@ -117,6 +131,9 @@ type World = {
   claimable: Record<string, [bigint, bigint]>
   noDecimals: boolean
   hubOrder: { deposit: bigint; redeem: bigint; claims: number }
+  gatewayManagers: HexString[]
+  foreignShareAssets: HexString[]
+  silentHooks: HexString[]
 }
 
 function world(over: Partial<World> = {}): World {
@@ -148,6 +165,9 @@ function world(over: Partial<World> = {}): World {
     claimable: {},
     noDecimals: false,
     hubOrder: { deposit: 0n, redeem: 0n, claims: 0 },
+    gatewayManagers: [],
+    foreignShareAssets: [],
+    silentHooks: [],
     ...over,
   }
 }
@@ -184,6 +204,7 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
         if (same(address, v33.hubRegistry)) return w.v33Reserved.manager
         if (same(address, v32.hubRegistry)) return w.admins.some((admin) => same(admin, args[1] as HexString))
         if (same(address, v32.balanceSheet)) return w.ramps.some((ramp) => same(ramp, args[1] as HexString))
+        if (same(address, v32.gateway)) return w.gatewayManagers.some((who) => same(who, args[1] as HexString))
         return false
       case 'currency':
         return 840n
@@ -240,6 +261,7 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
       case 'hookDataOf':
         return w.hookData[`${address.toLowerCase()}:${(args[0] as string).toLowerCase()}`] ?? `0x${'0'.repeat(32)}`
       case 'checkERC20Transfer': {
+        if (w.silentHooks.some((hook) => same(hook, address))) return new Revert('TransferBlocked')
         const to = (args[1] as string).toLowerCase()
         if (to === '0x000000000000000000000000000000000001cf60') return false
         if (to === zeroAddress) return true
@@ -247,6 +269,9 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
       }
       case 'poolEscrow':
         return zeroAddress
+      case 'vault':
+        if (same(address, v32.vaultRegistry)) return zeroAddress
+        return new Fail()
       case 'vaultDetails':
         return w.vaults.some((vault) => same(vault, args[0] as HexString))
           ? { assetId: USDC_ID.raw, asset: USDC, tokenId: 0n, isLinked: true }
@@ -306,7 +331,11 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
       case 'maxRedeemClaims':
         return 0
       case 'shareTokenDetails':
-        if (same(address, v32.spoke) && same(args[0] as HexString, OTHER_TOKEN))
+        if (
+          same(address, v32.spoke) &&
+          (same(args[0] as HexString, OTHER_TOKEN) ||
+            w.foreignShareAssets.some((asset) => same(asset, args[0] as HexString)))
+        )
           return [OTHER_POOL.raw, ShareClassId.from(OTHER_POOL, 1).raw]
         return new Fail()
       case 'valuation':
@@ -344,7 +373,8 @@ function reader(w: World, cid: CentrifugeId): MigrationInputsReader & { calls: s
         calls.push(call.functionName)
         encodeFunctionData({ abi: call.abi, functionName: call.functionName, args: call.args ?? [] })
         const value = script(call.address, call.functionName, call.args ?? [])
-        if (value instanceof Revert) return { status: 'failure', error: revertError(value.errorName) }
+        if (value instanceof Revert)
+          return { status: 'failure', error: revertError(value.errorName, call.abi, call.functionName) }
         if (value instanceof Fail) return { status: 'failure', error: new Error('failed') }
         return { status: 'success', result: value }
       })
@@ -707,6 +737,13 @@ describe('MigrationPreCheck', () => {
     expect(inSection(surplus.rows, 'spoke.escrow')[0]!.message).to.match(/recordedSurplus/)
   })
 
+  it("reads another pool's empty share class slot as absent, so the foreign-token probe finishes instead of stopping the spoke", async () => {
+    const report = await run(world({ otherPools: [OTHER_POOL] }))
+    expect(report.rows.filter((row) => row.code === 'spoke.report.stopped')).to.deep.equal([])
+    const probe = report.notes.find((note) => note.code === 'spoke.foreignShareTokens.probeSource')!
+    expect(probe.text).to.match(/\(1 other pools' tokens\)/)
+  })
+
   it("holds the arm on another pool's live membership under a mapped FullRestrictions hook (AS38)", async () => {
     const future = ((BigInt(Math.floor(Date.now() / 1000)) + 100_000n) << 64n).toString(16).padStart(32, '0')
     const w = world({
@@ -736,6 +773,26 @@ describe('MigrationPreCheck', () => {
     const info = inSection(expired.rows, 'spoke.foreignShareTokens').find((r) => /expired entry/.test(r.message))!
     expect(info.severity).to.equal('info')
     expect(info.knownSettled).to.equal(true)
+  })
+
+  describe("another pool's share token held in the escrow under a hook not ours", () => {
+    const hook = addr(0xf9)
+    const held = (over: Partial<World> = {}) =>
+      world({ escrowBalance: 7n, foreignShareAssets: [USDC], hookOf: { [USDC.toLowerCase()]: hook }, ...over })
+
+    it('keeps a refusal of an unknown target at info, since the fork walk and not the view decides the move (AS38)', async () => {
+      const rows = inSection((await run(held())).rows, 'spoke.escrow.foreign')
+      expect(rows.map((row) => [row.code, row.severity])).to.deep.equal([['spoke.escrow.foreign.notOursRefuses', 'info']])
+    })
+
+    it('reports a hook that does not answer the probe as a non-blocking warn, not as a refusal', async () => {
+      const rows = inSection((await run(held({ silentHooks: [hook] }))).rows, 'spoke.escrow.foreign')
+      expect(rows.map((row) => [row.code, row.severity, row.blocking])).to.deep.equal([
+        ['spoke.escrow.foreign.probeFailed', 'warn', false],
+      ])
+      expect(rows[0]!.message).to.match(/did not answer/)
+      expect(rows[0]!.message).to.match(/walking the rotation on a fork/)
+    })
   })
 
   it('stops two BS-granted v3.2 ramp instances of one class before arming', async () => {
@@ -984,6 +1041,88 @@ describe('MigrationPreCheck', () => {
     expect(report.chains).to.deep.equal([{ centrifugeId: HUB, block: 100n, roles: ['hub'] }])
     expect(report.rows.some((row) => row.section.startsWith('spoke.'))).to.equal(false)
     expect(report.notes.some((note) => /same-chain spoke's callbacks are synchronous/.test(note.text))).to.equal(true)
+  })
+
+  describe('the v3.2 Gateway UpdateManager sweep', () => {
+    const GATEWAY_DEPLOYED = 50n
+    const INPUT_MANAGER = addr(0x6a)
+    const SWEPT_MANAGER = addr(0x6b)
+    const topic = (who: HexString) => `0x${who.slice(2).padStart(64, '0')}` as HexString
+    const sweep = (
+      w: World,
+      gatewayLogsFromBlock: bigint,
+      hasCode = async (address: HexString, at: bigint) => same(address, v32.gateway) && at >= GATEWAY_DEPLOYED
+    ) => {
+      const spoke = site(w, SPOKE)
+      spoke.reader.hasCode = hasCode
+      spoke.reader.logs = async ({ address }) =>
+        same(address, v32.gateway)
+          ? [INPUT_MANAGER, SWEPT_MANAGER].map((who) => ({
+              topics: ['0x01', `0x${POOL.raw.toString(16).padStart(64, '0')}`, topic(who)] as HexString[],
+            }))
+          : []
+      return new MigrationPreCheck(
+        POOL,
+        new Map<CentrifugeId, PreCheckSite>([
+          [HUB, site(w, HUB)],
+          [SPOKE, spoke],
+        ]),
+        candidates({
+          spoke: async () => ({
+            managers: [INPUT_MANAGER],
+            vaults: [],
+            rampInstances: [],
+            ramp: { relayers: [], offrampAssets: [], offrampReceivers: [] },
+            rampClasses: [],
+          }),
+        }),
+        { poolProbe: { cidMax: 1, counterMax: 10, classMax: 2 }, gatewayLogsFromBlock }
+      ).run()
+    }
+    const managerRows = (report: PreCheckReport) => inSection(report.rows, 'spoke.managers')
+
+    it('names a from-block after the Gateway deployment as a gap, since a manager set before it never shows', async () => {
+      const report = await sweep(world(), GATEWAY_DEPLOYED + 1n)
+      const gap = managerRows(report).filter((row) => row.code === 'spoke.managers.gatewaySweepAfterDeploy')
+      expect(gap.map((row) => [row.severity, row.step, row.centrifugeId, row.source])).to.deep.equal([
+        ['gap', 'offboard', SPOKE, 'logs'],
+      ])
+      expect(gap[0]!.message).to.contain(`gatewayLogsFromBlock ${GATEWAY_DEPLOYED + 1n} is after the v3.2 Gateway`)
+    })
+
+    it('has no range gap for a from-block at or before the Gateway deployment', async () => {
+      for (const from of [GATEWAY_DEPLOYED, 0n]) {
+        const report = await sweep(world(), from)
+        expect(managerRows(report).map((row) => row.code)).to.not.include('spoke.managers.gatewaySweepAfterDeploy')
+      }
+    })
+
+    it('names a deployment block it cannot read (no archive RPC) as a gap and still sweeps, instead of stopping the chain', async () => {
+      const report = await sweep(world({ gatewayManagers: [SWEPT_MANAGER] }), GATEWAY_DEPLOYED + 1n, async () => {
+        throw new Error('missing trie node')
+      })
+      const rows = managerRows(report)
+      expect(report.rows.map((row) => row.code)).to.not.include('spoke.report.stopped')
+      const gap = rows.filter((row) => row.code === 'spoke.managers.gatewaySweepDeployUnchecked')
+      expect(gap.map((row) => [row.severity, row.step, row.centrifugeId, row.source])).to.deep.equal([
+        ['gap', 'offboard', SPOKE, 'logs'],
+      ])
+      expect(gap[0]!.message).to.contain('deployment block could not be checked').and.contain('archive')
+      expect(rows.map((row) => row.code)).to.not.include('spoke.managers.gatewaySweepAfterDeploy')
+      expect(rows.map((row) => row.code)).to.include('spoke.managers.liveGatewayManagerNotInOffboard')
+    })
+
+    it('tells a live manager only the sweep found to revoke it on v3.2, and keeps the offboard message for an input one', async () => {
+      const report = await sweep(world({ gatewayManagers: [INPUT_MANAGER, SWEPT_MANAGER] }), GATEWAY_DEPLOYED)
+      const live = managerRows(report).filter((row) => row.severity === 'warn')
+      expect(live.map((row) => [row.code, row.source, row.subject])).to.deep.equal([
+        ['spoke.managers.liveGatewayManager', 'idxchain', `gateway manager ${INPUT_MANAGER}`],
+        ['spoke.managers.liveGatewayManagerNotInOffboard', 'logs', `gateway manager (log sweep) ${SWEPT_MANAGER}`],
+      ])
+      expect(live[0]!.message).to.contain('The offboard removes the role')
+      expect(live[1]!.message).to.contain('not in the offboard input').and.contain('revoke it on v3.2 first')
+      expect(live[1]!.message).to.not.contain('The offboard removes the role')
+    })
   })
 })
 
