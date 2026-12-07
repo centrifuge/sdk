@@ -4598,6 +4598,15 @@ export class OnchainPM extends Entity {
         simulate?: boolean;
     }): Transaction;
     isAuthorized(): Query<boolean>;
+    isBridger(poolId: PoolId): Query<boolean>;
+    missingBridgers(entries: {
+        workflow: MarketplaceWorkflow;
+        excludedActions?: number[];
+    }[]): Query<    {
+    workflowRef: string;
+    poolId: PoolId;
+    reason: "missingRole" | "poolOnV3_2";
+    }[]>;
     // (undocumented)
     network: PoolNetwork;
     policy(strategist: HexString): Query<`0x${string}`>;
@@ -5272,6 +5281,11 @@ export class Pool extends Entity {
     }[], options?: {
         refundAddress?: HexString;
     }): Transaction;
+    updateBridgers(updates: {
+        centrifugeId: CentrifugeId;
+        address: HexString;
+        canBridge: boolean;
+    }[]): Transaction;
     updateMetadata(metadata: PoolMetadata): Transaction;
     updateOracleValuationFeeder(oracleValuation: HexString, centrifugeId: CentrifugeId, feeder: HexString, canFeed: boolean): Transaction;
     updatePoolManagers(updates: {
@@ -6867,6 +6881,9 @@ export type WithdrawManager = {
     manager: HexString;
     label?: string;
 };
+
+// @public
+export function workflowBridgerPools(workflow: MarketplaceWorkflow, poolId: PoolId, excludedActions?: number[]): PoolId[];
 
 // @public (undocumented)
 export type WorkflowDefaultValue = HexString | string | number | null;

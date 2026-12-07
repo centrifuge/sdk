@@ -30,6 +30,10 @@
  * pnpm symlinks, import both entry points at RUNTIME, and typecheck a
  * consumer file against the shipped .d.ts with `skipLibCheck: false`.
  *
+ * The install takes the lockfile's versions, nothing younger than the
+ * workspace's release-age quarantine, no lifecycle scripts and no tokens
+ * (`verify-install.mjs`): CI runs this with a package-read token.
+ *
  * Run: `pnpm --filter @centrifuge/sdk run verify:publish`
  * (requires `pnpm build:publish` first; CI runs both in the sdk job).
  */
@@ -39,6 +43,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { credentialFreeEnv, lockfileOverrides, releaseAgeCutoff, unlockedVersions } from './verify-install.mjs'
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const outDir = join(packageDir, 'dist-publish')
@@ -48,12 +53,38 @@ if (!existsSync(join(outDir, 'package.json'))) {
   process.exit(1)
 }
 
+const workspaceRoot = resolve(packageDir, '..', '..')
 const workDir = mkdtempSync(join(tmpdir(), 'centrifuge-sdk-verify-'))
-const run = (cmd, args, cwd) => execFileSync(cmd, args, { cwd, stdio: 'pipe', encoding: 'utf8' })
+const configDir = mkdtempSync(join(tmpdir(), 'centrifuge-sdk-verify-npmrc-'))
+const userNpmrc = join(configDir, 'user-npmrc')
+const globalNpmrc = join(configDir, 'global-npmrc')
+writeFileSync(userNpmrc, '')
+writeFileSync(globalNpmrc, '')
+const env = { ...credentialFreeEnv(process.env), NPM_CONFIG_USERCONFIG: userNpmrc, NPM_CONFIG_GLOBALCONFIG: globalNpmrc }
+const run = (cmd, args, cwd) => execFileSync(cmd, args, { cwd, env, stdio: 'pipe', encoding: 'utf8' })
+const lockText = readFileSync(join(workspaceRoot, 'pnpm-lock.yaml'), 'utf8')
+// Installed directly below at the versions under test, so not overridden.
+const UNPINNED = ['@centrifuge/sdk', 'typescript', 'zod']
+const cutoff = releaseAgeCutoff(readFileSync(join(workspaceRoot, 'pnpm-workspace.yaml'), 'utf8'))
+const npmInstall = (args) =>
+  run(
+    'npm',
+    [
+      'install',
+      '--silent',
+      '--no-audit',
+      '--no-fund',
+      '--ignore-scripts',
+      '--registry=https://registry.npmjs.org/',
+      `--before=${cutoff.toISOString()}`,
+      ...args,
+    ],
+    workDir
+  )
 
 try {
   console.log('verify:publish: packing')
-  const packed = run('npm', ['pack', '--pack-destination', workDir], outDir).trim().split('\n').pop()
+  const packed = run('npm', ['pack', '--ignore-scripts', '--pack-destination', workDir], outDir).trim().split('\n').pop()
   const tarball = join(workDir, packed)
 
   // A bare npm project: no workspace, no pnpm store, no symlinks back into
@@ -61,14 +92,26 @@ try {
   // declare, the install or the import fails here.
   writeFileSync(
     join(workDir, 'package.json'),
-    JSON.stringify({ name: 'verify-consumer', version: '1.0.0', type: 'module', private: true }, null, 2)
+    JSON.stringify(
+      {
+        name: 'verify-consumer',
+        version: '1.0.0',
+        type: 'module',
+        private: true,
+        overrides: lockfileOverrides(lockText, UNPINNED),
+      },
+      null,
+      2
+    )
   )
 
   // No zod is installed here on purpose: it is an OPTIONAL peer, and the
   // runtime must work without it. If the bundle ever re-externalises zod,
   // the runtime smoke test below fails to import.
   console.log('verify:publish: installing the tarball into a clean project (no zod)')
-  run('npm', ['install', '--silent', '--no-audit', '--no-fund', '--legacy-peer-deps', tarball], workDir)
+  npmInstall(['--legacy-peer-deps', tarball])
+  const drift = unlockedVersions(lockText, JSON.parse(readFileSync(join(workDir, 'package-lock.json'), 'utf8')), UNPINNED)
+  if (drift.length > 0) throw new Error(`installed versions pnpm-lock.yaml does not have: ${drift.join(', ')}`)
 
   // --- Runtime: both entry points must import and work. ---
   writeFileSync(
@@ -121,7 +164,7 @@ try {
   )
 
   const tsVersion = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')).devDependencies.typescript
-  run('npm', ['install', '--silent', '--no-audit', '--no-fund', '-D', `typescript@${tsVersion}`], workDir)
+  npmInstall(['-D', `typescript@${tsVersion}`])
 
   // Typecheck against BOTH zod majors. The consumer file imports only what a
   // normal app imports, so this is the realistic case -- and it is what
@@ -172,7 +215,7 @@ try {
     console.log(
       `verify:publish: typechecking against zod@${version} (skipLibCheck: ${skipLibCheck}, typescript@${tsVersion})`
     )
-    run('npm', ['install', '--silent', '--no-audit', '--no-fund', '--legacy-peer-deps', `zod@${version}`], workDir)
+    npmInstall(['--legacy-peer-deps', `zod@${version}`])
     writeTsconfig(skipLibCheck)
     run(tsc, ['--noEmit', '-p', 'tsconfig.json'], workDir)
   }
@@ -188,3 +231,4 @@ try {
 }
 
 rmSync(workDir, { recursive: true, force: true })
+rmSync(configDir, { recursive: true, force: true })

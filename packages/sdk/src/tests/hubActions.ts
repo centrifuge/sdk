@@ -166,6 +166,14 @@ export const HUB_ACTIONS: HubAction[] = [
     },
   },
   {
+    name: 'Pool.updateBridgers',
+    covers: ['updateManager'],
+    setup(centrifuge) {
+      const pool = new Pool(centrifuge, pool33Id)
+      return { pool, write: () => pool.updateBridgers([{ centrifugeId: SPOKE, address: who, canBridge: true }]) }
+    },
+  },
+  {
     name: 'Pool.updateOracleValuationFeeder',
     covers: ['managerCall'],
     skipMessages: 'the entity declares no message for a managerCall that stays on the hub chain, which costs nothing',

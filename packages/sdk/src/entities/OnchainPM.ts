@@ -1,16 +1,22 @@
 import type { SimpleMerkleTree } from '@openzeppelin/merkle-tree'
-import { combineLatest, firstValueFrom, from, map, of, switchMap } from 'rxjs'
+import { combineLatest, defer, firstValueFrom, from, map, of, switchMap } from 'rxjs'
 import { encodeFunctionData, toHex } from 'viem'
 import {
   ABIS_V3_3,
   encodeOnchainPMPolicyPayload,
   PROTOCOL_VERSION_V3_3,
+  UnsupportedForProtocolVersionError,
   type ContractAbis,
   type ProtocolVersion,
 } from '@centrifuge/protocol'
 import type { Centrifuge } from '../Centrifuge.js'
 import type { HexString } from '../types/index.js'
+import type { MarketplaceWorkflow } from '../types/workflow.js'
 import { addressToBytes32, encode } from '../utils/index.js'
+import { isV3_3, requireContract } from '../utils/protocolVersion.js'
+import { repeatOnEvents } from '../utils/rx.js'
+import type { PoolId } from '../utils/types.js'
+import { workflowBridgerPools } from '../utils/workflowBridgers.js'
 import type { Callback } from '../utils/scriptHash.js'
 import {
   buildWorkflowExecuteParams,
@@ -87,6 +93,98 @@ export class OnchainPM extends Entity {
           ).pipe(map((isMinter) => Boolean(isBalanceSheetManager) && Boolean(isMinter)))
         })
       )
+    )
+  }
+
+  /**
+   * Whether this OnchainPM holds the v3.3 `bridger` role of `poolId` on its chain. `Spoke.crosschainTransferShares`
+   * requires it of the owner whose shares move, so a transfer workflow reverts `NotBridger` without it. `poolId` is the
+   * pool whose shares the workflow moves ({@link workflowBridgerPools}), not necessarily this OnchainPM's pool; that
+   * pool's hub manager grants the role with `pool.updateBridgers`. `isAuthorized` does not include it, since only
+   * transfer workflows need it.
+   * @throws UnsupportedForProtocolVersionError when `poolId` is on v3.2 on this chain, whose spoke has no bridger role.
+   */
+  isBridger(poolId: PoolId) {
+    const self = this
+    const owner = this.address
+    return this._query(['isBridger', poolId.toString()], () =>
+      combineLatest([
+        from(this._root.protocolContext({ poolId, centrifugeId: this.network.centrifugeId })),
+        from(this._root.getClient(this.network.centrifugeId)),
+      ]).pipe(
+        switchMap(([ctx, client]) => {
+          if (!isV3_3(ctx)) {
+            throw new UnsupportedForProtocolVersionError(
+              'OnchainPM.isBridger',
+              ctx.protocolVersion,
+              'a v3.2 spoke transfers shares without a bridger role'
+            )
+          }
+          const spokeRegistry = requireContract(ctx, 'spokeRegistry')
+          return defer(() =>
+            client.readContract({
+              address: spokeRegistry,
+              abi: ABIS_V3_3.SpokeRegistry,
+              functionName: 'bridger',
+              args: [poolId.raw, owner],
+            })
+          ).pipe(
+            repeatOnEvents(
+              self._root,
+              {
+                address: spokeRegistry,
+                eventName: 'UpdateBridger',
+                filter: (events) =>
+                  events.some((event) => event.args.poolId === poolId.raw && event.args.who?.toLowerCase() === owner),
+              },
+              self.network.centrifugeId,
+              ctx.protocolVersion
+            )
+          )
+        })
+      )
+    )
+  }
+
+  /**
+   * Preflight for transfer workflows: per workflow, the pools whose shares it moves that this OnchainPM cannot bridge
+   * yet. `reason` is `'missingRole'` when that pool's hub manager still has to grant the role with
+   * `pool.updateBridgers`, and `'poolOnV3_2'` when the pool has not migrated, so a v3.3 spoke cannot move its shares at
+   * all. Empty when no transfer lacks the role, and on a v3.2 OnchainPM, whose spoke has no bridger role. A transfer
+   * action the entry excludes is not counted. The share's hook (`registrar.canBridge`) and the hub's bridging hook are
+   * not checked, so a transfer can still revert after an empty answer.
+   * @throws On a v3.3 OnchainPM, if a transfer action's pool id does not resolve, for the whole list, not only that
+   * entry.
+   */
+  missingBridgers(entries: { workflow: MarketplaceWorkflow; excludedActions?: number[] }[]) {
+    const self = this
+    return this._query(null, () =>
+      defer(async () => {
+        type Reason = 'missingRole' | 'poolOnV3_2'
+        const missing: { workflowRef: string; poolId: PoolId; reason: Reason }[] = []
+        if (!isV3_3(await self.network._protocolContext())) return missing
+        const perEntry = entries.map(({ workflow, excludedActions }) => ({
+          workflowRef: workflow.workflowRef,
+          poolIds: workflowBridgerPools(workflow, self.network.pool.id, excludedActions),
+        }))
+        const distinct = new Map(perEntry.flatMap(({ poolIds }) => poolIds).map((id) => [id.toString(), id]))
+        const reasons = new Map(
+          await Promise.all(
+            [...distinct.values()].map(async (poolId): Promise<[string, Reason | undefined]> => {
+              const ctx = await self._root.protocolContext({ poolId, centrifugeId: self.network.centrifugeId })
+              if (!isV3_3(ctx)) return [poolId.toString(), 'poolOnV3_2']
+              return [poolId.toString(), (await firstValueFrom(self.isBridger(poolId))) ? undefined : 'missingRole']
+            })
+          )
+        )
+        for (const { workflowRef, poolIds } of perEntry) {
+          for (const poolId of poolIds) {
+            const reason = reasons.get(poolId.toString())
+            if (reason) missing.push({ workflowRef, poolId, reason })
+          }
+        }
+        return missing
+      })
     )
   }
 

@@ -52,6 +52,7 @@ import {
 } from '../utils/authorizationCalldata.js'
 import type { PoolAuthorizationList } from '../utils/authorizationFold.js'
 import { NATIONAL_CURRENCY_METADATA } from '../utils/currencies.js'
+import { orderPoolManagerUpdates } from '../utils/poolManagerUpdates.js'
 import { simulateCalls } from '../utils/simulateCalls.js'
 import { workflowDefinitionHash } from '../utils/workflowDefinitionHash.js'
 import { migratePoolMetadataToV2, parsePoolMetadataV2 } from '../utils/poolMetadataMigration.js'
@@ -1920,37 +1921,13 @@ export class Pool extends Entity {
       const { hub, contractAbis: ABI } = await self._root.protocolContext(self.id)
 
       const existingManagers = await self.poolManagers()
-      const leftManagers = new Map<string, boolean>()
+      const ordered = orderPoolManagerUpdates(
+        existingManagers.map((manager) => manager.address),
+        updates,
+        ctx.signingAddress
+      )
 
-      existingManagers.forEach((manager) => {
-        leftManagers.set(manager.address.toLowerCase(), true)
-      })
-
-      updates.forEach(({ address, canManage }) => {
-        const addr = address.toLowerCase()
-        const managerExists = leftManagers.get(addr)
-
-        if (!managerExists && canManage) {
-          leftManagers.set(addr, true)
-        }
-
-        if (managerExists && !canManage) {
-          leftManagers.delete(addr)
-        }
-      })
-
-      if (leftManagers.size === 0) {
-        throw new Error('Cannot remove all pool managers')
-      }
-
-      // Ensure that updating the signer's address is always last in the batch,
-      // to prevent removing the signer from the list of managers, before having added others,
-      // which would cause the other updates to fail.
-      const selfUpdateIndex = updates.findIndex((u) => u.address.toLowerCase() === ctx.signingAddress.toLowerCase())
-      const selfUpdate = updates.splice(selfUpdateIndex >>> 0, 1)
-      updates.push(...selfUpdate)
-
-      const batch = updates.map(({ address, canManage }) =>
+      const batch = ordered.map(({ address, canManage }) =>
         encodeFunctionData({
           abi: ABI.Hub,
           functionName: 'updateHubManager',
@@ -2170,6 +2147,50 @@ export class Pool extends Entity {
       yield* wrapTransaction('Update oracle valuation feeder', ctx, {
         contract: oracleValuation,
         data,
+      })
+    }, this.centrifugeId)
+  }
+
+  /**
+   * Grant or withdraw the `bridger` role of this pool on spoke chains, with `Hub.updateManager` (v3.3 only).
+   * `Spoke.crosschainTransferShares` moves this pool's shares only for an owner holding the role on the source chain,
+   * so an OnchainPM whose workflows transfer them needs it there, whichever pool the OnchainPM belongs to.
+   * @throws UnsupportedForProtocolVersionError on a v3.2 pool, whose spoke has no bridger role.
+   * @throws If none of the updates targets a cross-chain enabled network.
+   */
+  updateBridgers(updates: { centrifugeId: CentrifugeId; address: HexString; canBridge: boolean }[]) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      const hubCtx = await self._root.protocolContext(self.id)
+      if (!isV3_3(hubCtx)) {
+        throw new UnsupportedForProtocolVersionError(
+          'Pool.updateBridgers',
+          hubCtx.protocolVersion,
+          'a v3.2 spoke transfers shares without a bridger role'
+        )
+      }
+      const enabledUpdates = filterCrosschainEnabledTargets(updates)
+      if (enabledUpdates.length === 0) {
+        throw new Error('No enabled networks to update bridgers')
+      }
+      const messages: Record<number, MessageTypeWithSubType[]> = {}
+      const data = enabledUpdates.map(({ centrifugeId, address, canBridge }) => {
+        addMessageForEnabledTarget(messages, centrifugeId, messageV3_3(MessageTypeV3_3.UpdateManager, self.id))
+        return builders.updateManager(builderContext(hubCtx), {
+          poolId: self.id.toString(),
+          centrifugeId: String(centrifugeId),
+          kind: 'bridger',
+          address,
+          canManage: canBridge,
+          refundAddress: ctx.signingAddress,
+        }).data as HexString
+      })
+
+      yield* wrapTransaction('Update bridgers', ctx, {
+        contract: hubCtx.hub,
+        policy: { poolId: self.id },
+        data,
+        messages,
       })
     }, this.centrifugeId)
   }

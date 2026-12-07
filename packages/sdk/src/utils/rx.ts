@@ -1,5 +1,5 @@
 import type { MonoTypeOperatorFunction, Observable, Subscriber, Subscription } from 'rxjs'
-import { filter, firstValueFrom, identity, lastValueFrom, repeat, ReplaySubject, share, Subject, timer } from 'rxjs'
+import { defer, filter, firstValueFrom, identity, lastValueFrom, repeat, ReplaySubject, share, Subject, timer } from 'rxjs'
 import type { ProtocolVersion } from '@centrifuge/protocol'
 import type { Abi, Log } from 'viem'
 import type { Centrifuge } from '../Centrifuge.js'
@@ -36,14 +36,32 @@ export function repeatOnEvents<T>(
   if (centrifuge.config.disableRepeatOnEvents) {
     return identity
   }
-  return repeat({
-    delay: () =>
-      centrifuge._filteredEvents(opts.address, opts.eventName, centrifugeId, protocolVersion).pipe(
-        filter((events) => {
-          return opts.filter ? opts.filter(events) : true
+  // The event stream replays its last batch to every new subscriber, and `repeat` resubscribes after each
+  // refetch. Acting on a batch only once per subscription stops a replayed batch triggering another refetch.
+  return (source) =>
+    defer(() => {
+      let lastBatch: string | undefined
+      return source.pipe(
+        repeat({
+          delay: () =>
+            centrifuge._filteredEvents(opts.address, opts.eventName, centrifugeId, protocolVersion).pipe(
+              filter((events) => {
+                const batch = batchKey(events)
+                if (batch !== undefined && batch === lastBatch) return false
+                if (opts.filter && !opts.filter(events)) return false
+                lastBatch = batch
+                return true
+              })
+            ),
         })
-      ),
-  })
+      )
+    })
+}
+
+function batchKey(events: Pick<Log, 'blockHash' | 'blockNumber' | 'logIndex' | 'transactionHash'>[]) {
+  const last = events[events.length - 1]
+  if (!last) return undefined
+  return `${last.blockHash ?? last.blockNumber}:${last.transactionHash}:${last.logIndex}`
 }
 
 export function makeThenable<T>($query: Observable<T>, exhaust = false) {

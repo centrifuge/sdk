@@ -4325,8 +4325,8 @@ export class ShareClass extends Entity {
     if (!bridgeEnabled) {
       throw new BridgeNotEnabledError(
         `Pool ${this.pool.id} has not made TokenBridge ${tokenBridge} a bridger on centrifugeId ` +
-          `${sourceCentrifugeId}: TokenBridge.send would revert NotBridger. A hub manager enables it with a ` +
-          'Bridger grant toward that chain.',
+          `${sourceCentrifugeId}: TokenBridge.send would revert NotBridger. A hub manager enables it with ` +
+          'pool.updateBridgers toward that chain.',
         { poolId: this.pool.id.toString(), sourceCentrifugeId, tokenBridge }
       )
     }
