@@ -1,11 +1,12 @@
 import { stubProjectedPools } from '../tests/utils.js'
 import { expect } from 'chai'
-import { firstValueFrom, of } from 'rxjs'
+import { firstValueFrom, of, Subject } from 'rxjs'
 import sinon from 'sinon'
 import { decodeFunctionData } from 'viem'
-import { ABIS_V3_2 as ABI } from '@centrifuge/protocol'
+import { ABIS_V3_2 as ABI, UnsupportedForProtocolVersionError } from '@centrifuge/protocol'
 import { Centrifuge } from '../Centrifuge.js'
 import type { HexString } from '../types/index.js'
+import { makeThenable } from '../utils/rx.js'
 import { PoolId } from '../utils/types.js'
 import { Pool } from './Pool.js'
 import { PoolNetwork } from './PoolNetwork.js'
@@ -210,7 +211,9 @@ describe('entities/OnchainPM', () => {
         },
       }
       sinon.stub(centrifuge, 'getClient').returns(of(client) as any)
-      sinon.stub(centrifuge as any, 'protocolContext').returns(of({ accountingToken: ACCOUNTING_TOKEN, contractAbis: ABI }) as any)
+      sinon
+        .stub(centrifuge as any, 'protocolContext')
+        .returns(of({ accountingToken: ACCOUNTING_TOKEN, contractAbis: ABI }) as any)
 
       const pool = new Pool(centrifuge, poolId.raw)
       sinon.stub(pool, 'isBalanceSheetManager').returns(of(options.isBsManager ?? true) as any)
@@ -258,6 +261,162 @@ describe('entities/OnchainPM', () => {
         sinon.restore()
         const noGrant = makeOnchainPM({ isBsManager: false, isMinter: true })
         expect(await firstValueFrom(noGrant.onchainPM.isAuthorized())).to.equal(false)
+      })
+    })
+
+    describe('bridger role', () => {
+      const SPOKE_REGISTRY = '0x8888888888888888888888888888888888888888' as HexString
+      const SHARE_POOL = PoolId.from(CENTRIFUGE_ID, 9)
+
+      /** `versions` maps a pool id to the version its context resolves to on this chain; every other pool is v3.3. */
+      function makeV33OnchainPM(bridgerOf: string[], versions: Record<string, string> = {}) {
+        const centrifuge = new Centrifuge({ environment: 'testnet' })
+        const reads: any[] = []
+        const client = {
+          readContract: async (args: any) => {
+            reads.push(args)
+            if (args.functionName === 'bridger') return bridgerOf.includes(String(args.args[0]))
+            throw new Error(`unexpected read: ${args.functionName}`)
+          },
+        }
+        sinon.stub(centrifuge, 'getClient').returns(of(client) as any)
+        sinon.stub(centrifuge as any, 'protocolContext').callsFake((target: any) =>
+          makeThenable(
+            of({
+              protocolVersion: versions[String(target.poolId)] ?? '3.3',
+              spokeRegistry: SPOKE_REGISTRY,
+              contractAbis: ABI,
+            })
+          )
+        )
+        const pool = new Pool(centrifuge, poolId.raw)
+        const network = new PoolNetwork(centrifuge, pool, CENTRIFUGE_ID)
+        return { centrifuge, onchainPM: new OnchainPM(centrifuge, network, ONCHAIN_PM), reads }
+      }
+
+      function transferWorkflow(workflowRef: string, poolInput: string, variables: Record<string, string> = {}) {
+        return {
+          workflowRef,
+          variables,
+          actions: [
+            {
+              target: '$spoke',
+              selector: 'function crosschainTransferShares(uint16,uint64,bytes16,bytes32,uint128,uint128)',
+              inputs: [
+                { parameter: 'uint16', input: ['2'] },
+                { parameter: 'uint64', input: [poolInput] },
+              ],
+            },
+          ],
+        } as any
+      }
+
+      it('reads bridger(poolId, this OnchainPM) on the v3.3 SpokeRegistry', async () => {
+        const { onchainPM, reads } = makeV33OnchainPM([SHARE_POOL.toString()])
+        expect(await firstValueFrom(onchainPM.isBridger(SHARE_POOL))).to.equal(true)
+        expect(reads[0].address).to.equal(SPOKE_REGISTRY)
+        expect(reads[0].args).to.deep.equal([SHARE_POOL.raw, ONCHAIN_PM])
+      })
+
+      it('reads the role again once an UpdateBridger event for this OnchainPM lands', async () => {
+        const bridgerOf: string[] = []
+        const { centrifuge, onchainPM, reads } = makeV33OnchainPM(bridgerOf)
+        const events$ = new Subject<any[]>()
+        sinon.stub(centrifuge as any, '_filteredEvents').returns(events$)
+        const values: boolean[] = []
+        const subscription = onchainPM.isBridger(SHARE_POOL).subscribe((value) => values.push(value))
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        events$.next([{ args: { poolId: PoolId.from(CENTRIFUGE_ID, 10).raw, who: ONCHAIN_PM } }])
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(reads).to.have.length(1)
+        bridgerOf.push(SHARE_POOL.toString())
+        events$.next([{ args: { poolId: SHARE_POOL.raw, who: ONCHAIN_PM } }])
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        subscription.unsubscribe()
+        expect(values).to.deep.equal([false, true])
+      })
+
+      it('refuses a pool on v3.2 on this chain, whose spoke has no bridger role', async () => {
+        const { onchainPM } = makeV33OnchainPM([], { [SHARE_POOL.toString()]: '3.2' })
+        let error: unknown
+        try {
+          await firstValueFrom(onchainPM.isBridger(SHARE_POOL))
+        } catch (e) {
+          error = e
+        }
+        expect(error).to.be.instanceOf(UnsupportedForProtocolVersionError)
+      })
+
+      it('lists the pools a transfer workflow needs and the OnchainPM lacks, and skips the rest', async () => {
+        const { onchainPM } = makeV33OnchainPM([poolId.toString()])
+        const missing = await firstValueFrom(
+          onchainPM.missingBridgers([
+            { workflow: transferWorkflow('held', '$sharePoolId', { sharePoolId: SHARE_POOL.toString() }) },
+            { workflow: transferWorkflow('own', '$poolId') },
+            { workflow: transferWorkflow('excluded', '42'), excludedActions: [0] },
+            { workflow: { workflowRef: 'account', variables: {}, actions: [] } as any },
+          ])
+        )
+        expect(
+          missing.map(({ workflowRef, poolId: pool, reason }) => [workflowRef, pool.toString(), reason])
+        ).to.deep.equal([['held', SHARE_POOL.toString(), 'missingRole']])
+      })
+
+      it('names a share pool still on v3.2 instead of a role nobody can grant', async () => {
+        const { onchainPM, reads } = makeV33OnchainPM([], { [SHARE_POOL.toString()]: '3.2' })
+        const missing = await firstValueFrom(
+          onchainPM.missingBridgers([
+            { workflow: transferWorkflow('held', '$sharePoolId', { sharePoolId: SHARE_POOL.toString() }) },
+          ])
+        )
+        expect(missing.map(({ poolId: pool, reason }) => [pool.toString(), reason])).to.deep.equal([
+          [SHARE_POOL.toString(), 'poolOnV3_2'],
+        ])
+        expect(reads).to.have.length(0)
+      })
+
+      it('reads a pool several workflows move once, and names each of those workflows', async () => {
+        const { onchainPM, reads } = makeV33OnchainPM([])
+        const missing = await firstValueFrom(
+          onchainPM.missingBridgers([
+            { workflow: transferWorkflow('first', '$sharePoolId', { sharePoolId: SHARE_POOL.toString() }) },
+            { workflow: transferWorkflow('second', SHARE_POOL.toString()) },
+          ])
+        )
+        expect(missing.map(({ workflowRef, poolId: pool, reason }) => [workflowRef, pool.toString(), reason])).to.deep.equal(
+          [
+            ['first', SHARE_POOL.toString(), 'missingRole'],
+            ['second', SHARE_POOL.toString(), 'missingRole'],
+          ]
+        )
+        expect(reads).to.have.length(1)
+      })
+
+      it('rejects the whole preflight when one transfer pool id does not resolve', async () => {
+        const { onchainPM, reads } = makeV33OnchainPM([])
+        let error: unknown
+        try {
+          await firstValueFrom(
+            onchainPM.missingBridgers([
+              { workflow: transferWorkflow('held', '$sharePoolId', { sharePoolId: SHARE_POOL.toString() }) },
+              { workflow: transferWorkflow('broken', '$unpinned') },
+            ])
+          )
+        } catch (e) {
+          error = e
+        }
+        expect(error).to.be.instanceOf(Error)
+        expect((error as Error).message).to.match(/"broken" transfers shares/)
+        expect(reads).to.have.length(0)
+      })
+
+      it('finds nothing missing on a v3.2 OnchainPM, whose spoke has no bridger role', async () => {
+        const { onchainPM, reads } = makeV33OnchainPM([], { [poolId.toString()]: '3.2' })
+        const missing = await firstValueFrom(
+          onchainPM.missingBridgers([{ workflow: transferWorkflow('own', '$poolId') }])
+        )
+        expect(missing).to.deep.equal([])
+        expect(reads).to.have.length(0)
       })
     })
 

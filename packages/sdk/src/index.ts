@@ -358,3 +358,4 @@ export {
   resolveWorkflowShareClassId,
 } from './utils/workflowExecute.js'
 export type { PolicyEntryInput } from './utils/workflowExecute.js'
+export { workflowBridgerPools } from './utils/workflowBridgers.js'

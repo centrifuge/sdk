@@ -182,8 +182,8 @@ export class InvalidBridgeChainError extends CentrifugeError {
 /**
  * The pool has not made the source chain's `TokenBridge` a bridger, so
  * `TokenBridge.send` would revert `NotBridger` and nobody but the pool's own
- * bridgers can move shares off that chain. A hub manager enables it with a
- * Bridger grant toward the chain (`Hub.updateManager`, kind `Bridger`).
+ * bridgers can move shares off that chain. A hub manager enables it with
+ * `pool.updateBridgers([{ centrifugeId, address: tokenBridge, canBridge: true }])`.
  * Raised before anything is approved or signed.
  */
 export class BridgeNotEnabledError extends CentrifugeError {
