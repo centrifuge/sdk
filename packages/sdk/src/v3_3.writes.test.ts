@@ -40,7 +40,13 @@ import { Pool } from './entities/Pool.js'
 import { PoolNetwork } from './entities/PoolNetwork.js'
 import { ShareClass } from './entities/ShareClass.js'
 import { Vault } from './entities/Vault.js'
-import { stubChain, stubHubPoolSet, stubLayerZeroGlobalSet, stubMigrationRows, stubProjectedPools } from './tests/utils.js'
+import {
+  stubChain,
+  stubHubPoolSet,
+  stubLayerZeroGlobalSet,
+  stubMigrationRows,
+  stubProjectedPools,
+} from './tests/utils.js'
 import { AccountType } from './types/holdings.js'
 import type { HexString } from './types/index.js'
 import {
@@ -737,6 +743,9 @@ describe('v3.3 writes', () => {
         )
       sinon.stub(pool, 'metadata').returns(thenable(null) as any)
       sinon.stub(pool, 'activeNetworks').returns(thenable([network]) as any)
+      sinon
+        .stub(pool, '_networkReadings')
+        .returns(thenable([network].map((network) => ({ network, state: 'active' }))) as any)
       sinon.stub(network, 'details').returns(thenable({ activeShareClasses: [{ id: scId33, shareClass }] }) as any)
       const built = await build(pool.update(null, [{ id: scId33, tokenName: 'New', symbolName: 'NEW' } as any]))
       expect(built.calls.map((c) => c.data)).to.include(

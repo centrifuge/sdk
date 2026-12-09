@@ -6,6 +6,7 @@ import { builders, resolveProtocolContext, type ProtocolContext } from '@centrif
 import { isPublicApiSupported } from '@centrifuge/queries/graphql'
 import { Centrifuge } from '../Centrifuge.js'
 import { RestDataSource } from '../data/RestDataSource.js'
+import { UnreadableNetworksError } from '../errors.js'
 import { backendRoutingTable } from '../data/routing.js'
 import type { HexString } from '../types/index.js'
 import type { PoolAction, PrepareOutcome, TxStrategy } from '../tx/TxStrategy.js'
@@ -105,7 +106,7 @@ function entities(centrifuge: Centrifuge) {
  * Put the pool into a state where `activeShareClasses` names this share class
  * on exactly `deployedOn`.
  *
- * `pool.activeNetworks()` and each network's `details()` are what
+ * `pool._networkReadings()` and each network's `details()` are what
  * `_notifySharePriceNetworks()` composes, so those are what is faked — not the
  * resolver itself, which is the code under test.
  *
@@ -118,7 +119,8 @@ function stubNetworks(
   centrifuge: Centrifuge,
   pool: Pool,
   networks: number[],
-  deployedOn: number[] = networks
+  deployedOn: number[] = networks,
+  unreadable: number[] = []
 ): void {
   const deployed = new Set(deployedOn)
   const poolNetworks = networks.map((centrifugeId) => {
@@ -136,7 +138,16 @@ function stubNetworks(
     )
     return network
   })
-  sinon.stub(pool, 'activeNetworks').returns(thenable(poolNetworks) as any)
+  const active = poolNetworks.filter((network) => !unreadable.includes(network.centrifugeId))
+  sinon.stub(pool, 'activeNetworks').returns(thenable(active) as any)
+  sinon.stub(pool, '_networkReadings').returns(
+    thenable(
+      poolNetworks.map((network) => ({
+        network,
+        state: unreadable.includes(network.centrifugeId) ? 'unreadable' : 'active',
+      }))
+    ) as any
+  )
 }
 
 /** A strategy that records the action and answers on the custodial route. */
@@ -531,6 +542,72 @@ describe('NAV writes: calldata parity', () => {
       expect(calls.get(SPOKE_CENT_ID)).to.equal(0)
       expect(calls.get(HUB_CENT_ID)).to.be.greaterThan(0)
     }
+  })
+
+  it('refuses an update while a network cannot be read, and names it, on both paths', async () => {
+    const THIRD_CENT_ID = 3
+    const { centrifuge, actions } = backendCentrifuge()
+    const { pool, shareClass } = entities(centrifuge)
+    stubNetworks(centrifuge, pool, [HUB_CENT_ID, SPOKE_CENT_ID, THIRD_CENT_ID], undefined, [THIRD_CENT_ID])
+
+    const error = await failure(shareClass.updateSharePrice(PRICE, UPDATED_AT, { refundAddress: REFUND }))
+    expect(error).to.be.instanceOf(UnreadableNetworksError)
+    expect(error?.message).to.contain(`network ${THIRD_CENT_ID}`)
+    expect(actions).to.have.length(0)
+
+    const local = localCentrifuge()
+    const localEntities = entities(local)
+    stubNetworks(local, localEntities.pool, [HUB_CENT_ID, SPOKE_CENT_ID, THIRD_CENT_ID], undefined, [THIRD_CENT_ID])
+    const localError = await local.buildOnly(localEntities.shareClass.updateSharePrice(PRICE, UPDATED_AT)).then(
+      () => undefined,
+      (error: Error) => error
+    )
+    expect(localError?.message).to.contain(`network ${THIRD_CENT_ID}`)
+  })
+
+  it('sends without a network that cannot be read once the caller skips it', async () => {
+    const THIRD_CENT_ID = 3
+    const { centrifuge, actions } = backendCentrifuge()
+    const { pool, shareClass } = entities(centrifuge)
+    stubNetworks(centrifuge, pool, [HUB_CENT_ID, SPOKE_CENT_ID, THIRD_CENT_ID], undefined, [THIRD_CENT_ID])
+
+    await firstValueFrom(
+      shareClass.updateSharePrice(PRICE, UPDATED_AT, { refundAddress: REFUND, skipNetworks: [THIRD_CENT_ID] })
+    )
+
+    expect(actions[0]!.payload).to.deep.include({ notifyNetworks: [String(HUB_CENT_ID), String(SPOKE_CENT_ID)] })
+  })
+
+  it('treats a failed share-token read as an unreadable network, not an undeployed one', async () => {
+    const THIRD_CENT_ID = 3
+    const { centrifuge, actions } = backendCentrifuge()
+    const { pool, shareClass } = entities(centrifuge)
+    stubNetworks(centrifuge, pool, [HUB_CENT_ID, SPOKE_CENT_ID, THIRD_CENT_ID])
+    const [, , third] = await pool._networkReadings()
+    ;(third!.network.details as sinon.SinonStub).returns(Promise.reject(new Error('HTTP request failed: 429')))
+
+    const error = await failure(shareClass.updateSharePrice(PRICE, UPDATED_AT, { refundAddress: REFUND }))
+    expect(error).to.be.instanceOf(UnreadableNetworksError)
+    expect(error.centrifugeIds).to.deep.equal([THIRD_CENT_ID])
+    expect(actions).to.have.length(0)
+
+    await firstValueFrom(
+      shareClass.updateSharePrice(PRICE, UPDATED_AT, { refundAddress: REFUND, requireAllNetworks: false })
+    )
+    expect(actions[0]!.payload).to.deep.include({ notifyNetworks: [String(HUB_CENT_ID), String(SPOKE_CENT_ID)] })
+  })
+
+  it('sends to the networks that answered when requireAllNetworks is false', async () => {
+    const THIRD_CENT_ID = 3
+    const { centrifuge, actions } = backendCentrifuge()
+    const { pool, shareClass } = entities(centrifuge)
+    stubNetworks(centrifuge, pool, [HUB_CENT_ID, SPOKE_CENT_ID, THIRD_CENT_ID], undefined, [SPOKE_CENT_ID])
+
+    await firstValueFrom(
+      shareClass.updateSharePrice(PRICE, UPDATED_AT, { refundAddress: REFUND, requireAllNetworks: false })
+    )
+
+    expect(actions[0]!.payload).to.deep.include({ notifyNetworks: [String(HUB_CENT_ID), String(THIRD_CENT_ID)] })
   })
 
   it('ignores a skipped network the share class is not deployed on', async () => {

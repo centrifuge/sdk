@@ -83,9 +83,9 @@ function makePool(options: {
   }) as any)
   // chainId → centrifugeId; the fixtures use chainId 100x the centrifugeId to keep them distinct.
   sinon.stub(centrifuge, 'id').callsFake((chainId: number) => of(chainId / 100) as any)
-  sinon
-    .stub(pool, 'activeNetworks')
-    .returns(of((options.networks ?? [CENT_ID]).map((id) => new PoolNetwork(centrifuge, pool, id))) as any)
+  const poolNetworks = (options.networks ?? [CENT_ID]).map((id) => new PoolNetwork(centrifuge, pool, id))
+  sinon.stub(pool, 'activeNetworks').returns(of(poolNetworks) as any)
+  sinon.stub(pool, '_networkReadings').returns(of(poolNetworks.map((network) => ({ network, state: 'active' }))) as any)
 
   return { centrifuge, pool }
 }

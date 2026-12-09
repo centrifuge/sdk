@@ -24,7 +24,7 @@ import {
   type MigrationInputsOptions,
   type V33Refs,
 } from './MigrationInputs.js'
-import { spokeCandidates } from './migrationInputsRead.js'
+import { gatewayDeployedAt, spokeCandidates } from './migrationInputsRead.js'
 import {
   migratedPreCheckReport,
   MigrationPreCheck,
@@ -43,7 +43,7 @@ import { activeSpokesOf, unreadableSpokesOf } from './migrationSpokes.js'
 import { isV3_3 } from '../utils/protocolVersion.js'
 
 export type MigrationPreCheckOptions = PreCheckOptions &
-  Pick<MigrationInputsOptions, 'hookLogsFromBlock' | 'hookMap'> & {
+  Pick<MigrationInputsOptions, 'hookLogsFromBlock' | 'gatewayLogsFromBlock' | 'hookMap'> & {
     /** The chains to read; every active network of the pool plus its hub by default. */
     centrifugeIds?: CentrifugeId[]
   }
@@ -96,6 +96,7 @@ async function siteFor(
   }
   const inputsOptions: MigrationInputsOptions = {
     ...(options.hookLogsFromBlock !== undefined ? { hookLogsFromBlock: options.hookLogsFromBlock } : {}),
+    ...(options.gatewayLogsFromBlock !== undefined ? { gatewayLogsFromBlock: options.gatewayLogsFromBlock } : {}),
     ...(options.hookMap ? { hookMap: options.hookMap } : {}),
   }
   const reader = clientReader(client, block)
@@ -122,7 +123,8 @@ async function siteFor(
       v33Refs,
       ctx.contractAbis,
       centrifugeId,
-      inputsOptions
+      inputsOptions,
+      await gatewayDeployedAt(root, centrifugeId, v32RefsOf(ctx).gateway)
     ),
     v32: {
       ...v32RefsOf(ctx),

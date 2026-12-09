@@ -1,7 +1,14 @@
 import { ABIS_V3_2 } from '@centrifuge/protocol'
 import { expect } from 'chai'
 import sinon from 'sinon'
-import { BaseError, ContractFunctionRevertedError, zeroAddress, encodeFunctionData } from 'viem'
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  zeroAddress,
+  encodeAbiParameters,
+  encodeEventTopics,
+  encodeFunctionData,
+} from 'viem'
 import type { HexString } from '../types/index.js'
 import { AssetId, PoolId, ShareClassId } from '../utils/types.js'
 import {
@@ -56,17 +63,14 @@ function revertError(errorName: string) {
 }
 
 /** A reader answering from a script keyed by function name; a `Revert` answers a named revert, a `Fail` a failed read. */
-type LogRequest = { address: HexString; topics: HexString[]; fromBlock: bigint }
+type LogRequest = { address: HexString; topics: HexString[]; fromBlock: bigint; toBlock?: bigint }
+type Log = { topics: HexString[]; data: HexString }
 type Scripted = MigrationInputsReader & {
   calls: { address: HexString; functionName: string; args: readonly unknown[] }[]
   logsRequested: LogRequest[]
 }
 
-function scripted(
-  script: Script,
-  block = 100n,
-  logScript?: (input: LogRequest) => { topics: HexString[] }[]
-): Scripted {
+function scripted(script: Script, block = 100n, logScript?: (input: LogRequest) => Log[]): Scripted {
   const calls: { address: HexString; functionName: string; args: readonly unknown[] }[] = []
   const logsRequested: LogRequest[] = []
   return {
@@ -95,7 +99,7 @@ function scripted(
   }
 }
 
-function derivation(script: Script, options = {}, logScript?: (input: LogRequest) => { topics: HexString[] }[]) {
+function derivation(script: Script, options = {}, logScript?: (input: LogRequest) => Log[]) {
   const reader = scripted(script, 100n, logScript)
   return { reader, d: new MigrationInputsDerivation(reader, v32, v33, ABIS_V3_2 as any, SPOKE, options) }
 }
@@ -198,6 +202,7 @@ describe('MigrationInputsDerivation', () => {
     })
     sinon.stub(d, 'spokeClasses').resolves({ scIds: [sc1, sc2], tokens: [addr(0x51), addr(0x52)] })
     sinon.stub(d, 'liveManagers').resolves([])
+    sinon.stub(d, 'gatewayManagerSweep').resolves({ fromBlock: 0n, logs: 0, managers: [] })
     sinon.stub(d, 'rotationAssets').resolves([])
     sinon.stub(d, 'v32Ramps').resolves([])
     sinon.stub(d, 'syncReserveKeys').resolves([])
@@ -238,6 +243,7 @@ describe('MigrationInputsDerivation', () => {
     )
     sinon.stub(d, 'spokeClasses').resolves({ scIds: [sc1], tokens: [addr(0x51)] })
     sinon.stub(d, 'liveManagers').resolves([])
+    sinon.stub(d, 'gatewayManagerSweep').resolves({ fromBlock: 0n, logs: 0, managers: [] })
     sinon.stub(d, 'rotationAssets').resolves([])
     sinon.stub(d, 'v32Ramps').resolves([])
     sinon.stub(d, 'syncReserveKeys').resolves([])
@@ -252,7 +258,7 @@ describe('MigrationInputsDerivation', () => {
     ramp: { relayers: [], offrampAssets: [], offrampReceivers: [] },
   })
 
-  it("seeds the onboard with every vault the facade unlinked from the ARM slot the offboard leaves, with no indexer vaults", async () => {
+  it('seeds the onboard with every vault the facade unlinked from the ARM slot the offboard leaves, with no indexer vaults', async () => {
     const { d } = afterOffboard(2, [addr(0xd1), addr(0xd2)])
 
     const inventory = await d.spokeInventory(POOL, 1, indexed([]))
@@ -265,7 +271,10 @@ describe('MigrationInputsDerivation', () => {
   it('refuses to build after the offboard when the facade unlinked a vault neither the registry nor the indexer names', async () => {
     const { d } = afterOffboard(3, [addr(0xd1), addr(0xd2)])
 
-    await rejects(d.spokeInventory(POOL, 1, indexed([])), /2 of the candidates read as unlinked by the facade, expected 3/)
+    await rejects(
+      d.spokeInventory(POOL, 1, indexed([])),
+      /2 of the candidates read as unlinked by the facade, expected 3/
+    )
   })
 
   it('does not ask the facade for its count when no facade is configured', async () => {
@@ -436,6 +445,7 @@ describe('MigrationInputsDerivation', () => {
         topics.length === 2
           ? [who, gone].map((grantee) => ({
               topics: [topics[0]!, topics[1]!, `0x${grantee.slice(2).padStart(64, '0')}` as HexString],
+              data: '0x' as HexString,
             }))
           : []
     )
@@ -448,6 +458,268 @@ describe('MigrationInputsDerivation', () => {
     const { d, reader } = derivation({ hook: () => addr(0x11) }, { hookLogsFromBlock: 50n })
     reader.hasCode = async () => true
     await rejects(d.hookGrants([sc1], [addr(0x51)]), /after hook .* was deployed/)
+  })
+
+  describe('the v3.2 Gateway manager sweep', () => {
+    const DEPLOYED = 40n
+    const OTHER_POOL = PoolId.from(1, 9)
+    const indexedManager = addr(0xb2)
+    const logOnly = addr(0xb4)
+    const revoked = addr(0xb5)
+    const otherPoolManager = addr(0xb6)
+    const updateManager = (pool: PoolId, who: HexString, canManage: boolean): Log => ({
+      topics: encodeEventTopics({ abi: ABIS_V3_2.Gateway, eventName: 'UpdateManager' }) as HexString[],
+      data: encodeAbiParameters(
+        [{ type: 'uint64' }, { type: 'address' }, { type: 'bool' }],
+        [pool.raw, who, canManage]
+      ) as HexString,
+    })
+    const gatewayLogs = [
+      updateManager(POOL, indexedManager, true),
+      updateManager(POOL, logOnly, true),
+      updateManager(POOL, revoked, true),
+      updateManager(POOL, revoked, false),
+      updateManager(OTHER_POOL, otherPoolManager, true),
+    ]
+    const live = [indexedManager, logOnly, otherPoolManager]
+    const sweepWorld = (
+      options: { gatewayLogsFromBlock?: bigint } = {},
+      logScript: (input: LogRequest) => Log[] = () => gatewayLogs,
+      deployedAt: bigint | null = DEPLOYED
+    ) => {
+      const reader = scripted(
+        {
+          manager: (address, [, who]) =>
+            same(address, v32.gateway) && live.some((manager) => same(manager, who as HexString)),
+        },
+        100n,
+        logScript
+      )
+      const d = new MigrationInputsDerivation(reader, v32, v33, ABIS_V3_2 as any, SPOKE, options, deployedAt)
+      reader.hasCode = async (address, at) => same(address, v32.gateway) && at >= DEPLOYED
+      sinon.stub(d, 'spokeClasses').resolves({ scIds: [sc1], tokens: [addr(0x51)] })
+      sinon.stub(d, 'registeredAssets').resolves({ assetIds: [], assets: [], tokenIds: [] })
+      sinon.stub(d, 'linkedVaultsOnChain').resolves([])
+      sinon.stub(d, 'liveVaults').resolves({ vaults: [], unknown: [], unlinked: [] })
+      sinon.stub(d, 'rotationAssets').resolves([])
+      sinon.stub(d, 'v32Ramps').resolves([])
+      sinon.stub(d, 'syncReserveKeys').resolves([])
+      sinon.stub(d, 'registeredAssetPriceKeys').resolves([])
+      sinon.stub(d, 'hookGrants').resolves([])
+      return { d, reader }
+    }
+    const candidates = {
+      managers: [indexedManager],
+      vaults: [],
+      rampInstances: [],
+      ramp: { relayers: [], offrampAssets: [], offrampReceivers: [] },
+    }
+    const offboardManagers = async (d: MigrationInputsDerivation) =>
+      d.offboardInput(await d.spokeInventory(POOL, 1, candidates), []).gatewayManagers
+
+    it('removes a live Gateway manager only the UpdateManager logs name, swept from the deployment block the address book records', async () => {
+      const { d, reader } = sweepWorld()
+      const managers = await offboardManagers(d)
+      expect(managers).to.deep.equal([indexedManager, logOnly])
+      expect(reader.logsRequested.map((request) => [request.address, request.fromBlock])).to.deep.equal([
+        [v32.gateway, DEPLOYED],
+      ])
+    })
+
+    it('re-reads a manager the logs name and leaves it out once its grant was revoked, and one of another pool', async () => {
+      const { d, reader } = sweepWorld()
+      const managers = await offboardManagers(d)
+      const reread = reader.calls.filter((call) => call.functionName === 'manager' && same(call.address, v32.gateway))
+      expect(reread.some((call) => same(call.args[1] as HexString, revoked))).to.equal(true)
+      expect(managers.some((who) => same(who as HexString, revoked))).to.equal(false)
+      expect(managers.some((who) => same(who as HexString, otherPoolManager))).to.equal(false)
+    })
+
+    it('sweeps once per pool, so the pre-check and the inventory read the same sweep', async () => {
+      const { d, reader } = sweepWorld()
+      await offboardManagers(d)
+      await d.gatewayManagerSweep(POOL)
+      expect(reader.logsRequested).to.have.length(1)
+    })
+
+    it('refuses the inventory when the address book records no deployment block for the Gateway, without searching the chain', async () => {
+      const { d, reader } = sweepWorld({}, undefined, null)
+      const hasCode = sinon.spy(reader, 'hasCode')
+      await rejects(d.spokeInventory(POOL, 1, candidates), /records no deployment block for the v3.2 Gateway/)
+      expect(hasCode.called).to.equal(false)
+      expect(reader.logsRequested).to.have.length(0)
+    })
+
+    it('refuses the inventory when the code read at the read block fails', async () => {
+      const { d, reader } = sweepWorld()
+      const blocks: bigint[] = []
+      reader.hasCode = async (_, at) => {
+        blocks.push(at)
+        throw new Error('rpc down')
+      }
+      await rejects(d.spokeInventory(POOL, 1, candidates), /code at block 100 failed \(rpc down\)/)
+      expect(blocks).to.deep.equal([100n])
+    })
+
+    it('refuses the inventory when the Gateway has no code at the read block', async () => {
+      const { d, reader } = sweepWorld()
+      reader.hasCode = async () => false
+      await rejects(d.spokeInventory(POOL, 1, candidates), /has no code at block 100/)
+    })
+
+    it('verifies the recorded deployment block on chain: no code at the block before, code at the block', async () => {
+      const { d, reader } = sweepWorld()
+      const blocks: bigint[] = []
+      const answer = reader.hasCode.bind(reader)
+      reader.hasCode = async (address, at) => {
+        blocks.push(at)
+        return answer(address, at)
+      }
+      await offboardManagers(d)
+      expect(blocks.sort()).to.deep.equal([DEPLOYED - 1n, DEPLOYED, 100n].sort())
+    })
+
+    it('refuses the inventory when the Gateway already has code before the block the address book records', async () => {
+      const { d, reader } = sweepWorld({}, undefined, DEPLOYED + 10n)
+      await rejects(
+        d.spokeInventory(POOL, 1, candidates),
+        /already has its code at block 49, so the sweep has no verified start/
+      )
+      expect(reader.logsRequested).to.have.length(0)
+    })
+
+    it('refuses the inventory when the Gateway has no code at the block the address book records', async () => {
+      const { d, reader } = sweepWorld({}, undefined, DEPLOYED - 10n)
+      await rejects(
+        d.spokeInventory(POOL, 1, candidates),
+        /has no code at block 30, so the sweep has no verified start/
+      )
+      expect(reader.logsRequested).to.have.length(0)
+    })
+
+    it('refuses the inventory when the RPC cannot read code at the recorded deployment block, as a non-archive node', async () => {
+      const { d, reader } = sweepWorld()
+      reader.hasCode = async (_, at) => {
+        if (at < 100n) throw new Error('missing trie node')
+        return true
+      }
+      await rejects(
+        d.spokeInventory(POOL, 1, candidates),
+        /deployment block 40 failed \(missing trie node\).*needs an archive RPC/
+      )
+      expect(reader.logsRequested).to.have.length(0)
+    })
+
+    it('refuses a gatewayLogsFromBlock after the Gateway deployment and sweeps from one at or before it', async () => {
+      await rejects(
+        offboardManagers(sweepWorld({ gatewayLogsFromBlock: DEPLOYED + 1n }).d),
+        /gatewayLogsFromBlock 41 is after the v3.2 Gateway .* deployed at block 40/
+      )
+      const { d, reader } = sweepWorld({ gatewayLogsFromBlock: DEPLOYED - 5n })
+      expect(await offboardManagers(d)).to.deep.equal([indexedManager, logOnly])
+      expect(reader.logsRequested[0]!.fromBlock).to.equal(DEPLOYED - 5n)
+    })
+
+    it('splits a log range the RPC refuses and still reads every log of it', async () => {
+      const at = (block: bigint, log: Log) => ({ block, log })
+      const placed = [at(41n, gatewayLogs[0]!), at(70n, gatewayLogs[1]!), at(99n, gatewayLogs[2]!)]
+      const { d, reader } = sweepWorld({}, ({ fromBlock, toBlock = 100n }) => {
+        if (toBlock - fromBlock + 1n > 10n) throw new Error('block range too large')
+        return placed.filter(({ block }) => block >= fromBlock && block <= toBlock).map(({ log }) => log)
+      })
+      expect(await offboardManagers(d)).to.deep.equal([indexedManager, logOnly])
+      const answered = reader.logsRequested.filter(({ fromBlock, toBlock = 100n }) => toBlock - fromBlock + 1n <= 10n)
+      expect(answered[0]!.fromBlock).to.equal(DEPLOYED)
+      expect(answered[answered.length - 1]!.toBlock).to.equal(100n)
+    })
+
+    it('learns a strict getLogs block cap, so 100M blocks under a 10k cap take about one call per 10k blocks', async () => {
+      const head = DEPLOYED + 100_000_000n - 1n
+      const reader = scripted({ manager: () => false }, head, ({ fromBlock, toBlock = head }) => {
+        if (toBlock - fromBlock + 1n > 10_000n) throw new Error('block range too large')
+        return []
+      })
+      reader.hasCode = async (_, at) => at >= DEPLOYED
+      const d = new MigrationInputsDerivation(reader, v32, v33, ABIS_V3_2 as any, SPOKE, {}, DEPLOYED)
+      await d.gatewayManagerSweep(POOL)
+      const answered = reader.logsRequested.filter(({ fromBlock, toBlock = head }) => toBlock - fromBlock < 10_000n)
+      answered.forEach((request, i) =>
+        expect(request.fromBlock).to.equal(i === 0 ? DEPLOYED : answered[i - 1]!.toBlock! + 1n)
+      )
+      expect(answered[answered.length - 1]!.toBlock).to.equal(head)
+      expect(reader.logsRequested.length).to.be.below(10_200)
+    })
+
+    const withFakeTimers = async <T>(run: () => Promise<T>): Promise<T> => {
+      const clock = sinon.useFakeTimers()
+      try {
+        const settled = run().then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error })
+        )
+        await clock.runAllAsync()
+        const outcome = await settled
+        if ('error' in outcome) throw outcome.error
+        return outcome.value
+      } finally {
+        clock.restore()
+      }
+    }
+
+    it('refuses the inventory when the RPC refuses the logs at every range, instead of a partial set', async () => {
+      const { d } = sweepWorld({}, () => {
+        throw new Error('block range too large')
+      })
+      await rejects(
+        d.spokeInventory(POOL, 1, candidates),
+        /refused the v3.2 Gateway UpdateManager logs of block \d+ as too large a range.*block range too large/
+      )
+    })
+
+    it('retries a log read that fails for another reason at the same range, so a flaky RPC does not narrow the sweep', async () => {
+      let failed = 0
+      const { d, reader } = sweepWorld({}, () => {
+        if (failed < 2) {
+          failed += 1
+          throw new Error('request timed out')
+        }
+        return gatewayLogs
+      })
+      expect(await withFakeTimers(() => offboardManagers(d))).to.deep.equal([indexedManager, logOnly])
+      expect(reader.logsRequested).to.have.length(3)
+      reader.logsRequested.forEach((request) => {
+        expect(request.fromBlock).to.equal(DEPLOYED)
+        expect(request.toBlock).to.equal(100n)
+      })
+    })
+
+    it('refuses with the RPC error, not a range cap, when a log read keeps failing for another reason', async () => {
+      const { d, reader } = sweepWorld({}, () => {
+        throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+      })
+      await rejects(
+        withFakeTimers(() => d.spokeInventory(POOL, 1, candidates)),
+        /failed the v3.2 Gateway UpdateManager logs of blocks 40 to 100 3 times in a row \(Too Many Requests/
+      )
+      expect(reader.logsRequested).to.have.length(3)
+    })
+
+    it('reads a -32005 error, or one whose cause names a range limit, as a range refusal and narrows the range', async () => {
+      for (const refusal of [
+        Object.assign(new Error('Limit exceeded'), { code: -32005 }),
+        new Error('RPC Request failed.', { cause: { message: 'eth_getLogs is limited to a 10,000 range' } }),
+      ]) {
+        const { d, reader } = sweepWorld({}, ({ fromBlock, toBlock = 100n }) => {
+          if (toBlock - fromBlock + 1n > 10n) throw refusal
+          return []
+        })
+        await d.gatewayManagerSweep(POOL)
+        expect(reader.logsRequested[reader.logsRequested.length - 1]!.toBlock).to.equal(100n)
+        expect(reader.logsRequested.some(({ fromBlock, toBlock = 100n }) => toBlock - fromBlock + 1n <= 10n)).to.equal(
+          true
+        )
+      }
+    })
   })
 
   describe('the inputs', () => {

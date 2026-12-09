@@ -10,6 +10,7 @@ import {
   DeploymentVerificationError,
   getDeployment,
   resolveProtocolContext,
+  UnsupportedForProtocolVersionError,
   type DeploymentRegistryData,
 } from '@centrifuge/protocol'
 import sinon from 'sinon'
@@ -345,8 +346,10 @@ describe('contract ABIs on the context', () => {
     const v33 = await centrifuge.protocolContext(1)
     const v32 = await centrifuge.protocolContext({ centrifugeId: 1, protocolVersion: '3.2' })
     expect((v33.contractAbis.Hub as unknown) === ABIS_V3_3.Hub, 'v3.3 Hub ABI').to.equal(true)
-    expect(v32.contractAbis).to.equal(ABIS_V3_2)
+    expect(v32.contractAbis.Hub).to.equal(ABIS_V3_2.Hub)
     expect(v32.contractAbis.Hub).to.equal(ABI.Hub)
+    expect(v33.contractAbis.SpokeRegistry).to.equal(ABIS_V3_3.SpokeRegistry)
+    expect(() => v32.contractAbis.SpokeRegistry).to.throw(UnsupportedForProtocolVersionError)
   })
 
   it('resolves a spoke-side context from the pool version with the spoke address set', async () => {

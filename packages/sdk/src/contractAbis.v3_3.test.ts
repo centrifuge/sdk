@@ -1,5 +1,7 @@
 import { expect } from 'chai'
-import { ABIS_V3_2, ABIS_V3_3, getContractAbis } from '@centrifuge/protocol'
+import { ABIS_V3_2, ABIS_V3_3, getContractAbis, UnsupportedForProtocolVersionError } from '@centrifuge/protocol'
+import type { SdkProtocolContext } from './Centrifuge.js'
+import { spokeReadTarget } from './utils/protocolVersion.js'
 
 // `getContractAbis('3.3')` hands the SDK the v3.3 ABIs typed as the v3.2 set,
 // which is a promise only for the calls v3.3 kept. These are the calls the SDK
@@ -114,5 +116,21 @@ describe('v3.3 contract ABIs under the v3.2 names', () => {
       expect(before, `BalanceSheet.${name} is not in the v3.2 set`).to.not.be.empty
       expect(signatures(v3_3Contracts[contract]!, name), `${contract}.${name}`).to.deep.equal(before)
     }
+  })
+})
+
+describe('contractAbis.SpokeRegistry', () => {
+  it('is, on a v3.3 context, the ABI spokeReadTarget reads the registry with', () => {
+    const contractAbis = getContractAbis('3.3')
+    const ctx = {
+      protocolVersion: '3.3',
+      spokeRegistry: '0x0000000000000000000000000000000000000001',
+      contractAbis,
+    } as unknown as SdkProtocolContext
+    expect(spokeReadTarget(ctx).abi).to.equal(contractAbis.SpokeRegistry)
+  })
+
+  it('throws on a v3.2 context, which has no SpokeRegistry', () => {
+    expect(() => getContractAbis('3.2').SpokeRegistry).to.throw(UnsupportedForProtocolVersionError)
   })
 })

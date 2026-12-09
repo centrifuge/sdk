@@ -14,7 +14,6 @@ import {
   MAX_V32_CENTRIFUGE_ID,
   MigrationInputsDerivation,
   present,
-  topicOf,
   unique,
   word,
   type Call,
@@ -174,13 +173,9 @@ export const PRECHECK_CODES = [
   'spoke.hooks.targetsUnread',
   'spoke.managers.balanceSheet',
   'spoke.managers.balanceSheetGap',
-  'spoke.managers.gatewayGap',
   'spoke.managers.gatewaySweep',
-  'spoke.managers.gatewaySweepAfterDeploy',
-  'spoke.managers.gatewaySweepDeployUnchecked',
-  'spoke.managers.gatewaySweepEmpty',
+  'spoke.managers.gatewaySweepFailed',
   'spoke.managers.liveGatewayManager',
-  'spoke.managers.liveGatewayManagerNotInOffboard',
   'spoke.managers.summary',
   'spoke.pointer.arm',
   'spoke.pointer.frozen',
@@ -411,8 +406,6 @@ export type PreCheckCandidates = {
 export type PreCheckOptions = {
   /** The pool probe window of the foreign share-token sections; the reference's 16 x 128 x 64 by default. */
   poolProbe?: { cidMax?: number; counterMax?: number; classMax?: number }
-  /** First block of the v3.2 Gateway `UpdateManager` sweep; omitted, gateway managers rest on the indexer candidates. */
-  gatewayLogsFromBlock?: bigint
   /** Whether `activate` installs the bridge circuit breaker (the plan's `bridgeCircuitBreaker`). */
   bridgeCircuitBreaker?: boolean
 }
@@ -466,8 +459,6 @@ export const PRECHECK_ABI = parseAbi([
   'function toTokenId(uint64 poolId, address asset, bool liability) view returns (uint256)',
   'function previewManager(uint64 poolId, bytes16 scId) view returns (address)',
   'function vaultDetails(address vault) view returns (uint128 assetId, address asset, uint256 tokenId, bool isLinked)',
-  'event UpdateManager(uint64 indexed poolId, address indexed who, bool canManage)',
-  'event Rely(address indexed user)',
   'error ShareTokenDoesNotExist()',
 ])
 
@@ -496,8 +487,6 @@ const PROBE_FROM = '0x1111111111111111111111111111111111111111' as HexString
 const PROBE_TO = '0x2222222222222222222222222222222222222222' as HexString
 const LIVE_GATEWAY_MANAGER =
   'a live v3.2 Gateway manager can lift the M2b outgoing block; AS26 expected none fleet-wide. The offboard removes the role and does not carry it to v3.3: the pool admins re-grant it after activation if they want it'
-const SWEEP_ONLY_GATEWAY_MANAGER =
-  'a live v3.2 Gateway manager can lift the M2b outgoing block; AS26 expected none fleet-wide. Only the log sweep finds it: it is not in the offboard input, so the offboard leaves the role in place; revoke it on v3.2 first'
 const PRICE_KINDS = ['NotifyPricePoolPerShare', 'NotifyPricePoolPerAsset']
 
 /** The parked v3.2 share transfers the migration ignores (AS39), by pool, lane and hash; read 2026-10-22. */
@@ -773,7 +762,6 @@ const CLAIMABLE_CODES = {
 
 const cidList = (cids: readonly CentrifugeId[]) => cids.join(', ')
 const same = (a: HexString, b: HexString) => isAddressEqual(a, b)
-const bytes32ToAddress = (value: HexString): HexString => `0x${value.slice(2, 42)}` as HexString
 
 /**
  * The off-chain half of the v3.3 migration's validation, as `PreCheck.s.sol` reports it: everything the
@@ -3590,22 +3578,29 @@ export class MigrationPreCheck {
   private async spokeManagers(site: PreCheckSite, candidates: MigrationSpokeCandidates): Promise<HexString[]> {
     const section = 'spoke.managers'
     const cid = site.centrifugeId
-    const [bs, gw] = await Promise.all([
+    const [bs, indexed, sweep] = await Promise.all([
       site.inputs.liveManagers(this.poolId, site.v32.balanceSheet, [
         ...candidates.managers,
         ...candidates.rampInstances,
       ]),
       site.inputs.liveManagers(this.poolId, site.v32.gateway, candidates.managers),
+      site.inputs
+        .gatewayManagerSweep(this.poolId)
+        .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error)))),
     ])
+    const swept = sweep instanceof Error ? [] : sweep.managers.filter((who) => !includes(indexed, who))
     for (const who of bs) this.note('spoke.managers.balanceSheet', section, cid, `balance-sheet manager ${who}`)
-    for (const who of gw)
+    for (const [who, source] of [
+      ...indexed.map((who) => [who, 'idxchain'] as const),
+      ...swept.map((who) => [who, 'logs'] as const),
+    ])
       this.row(
         'spoke.managers.liveGatewayManager',
         'warn',
         section,
         'offboard',
         cid,
-        'idxchain',
+        source,
         `gateway manager ${who}`,
         LIVE_GATEWAY_MANAGER
       )
@@ -3613,7 +3608,7 @@ export class MigrationPreCheck {
       'spoke.managers.summary',
       section,
       cid,
-      `${bs.length} balance-sheet, ${gw.length} gateway managers among ${candidates.managers.length} indexer poolManagers candidates + ${candidates.rampInstances.length} onOffRampManagers rows`
+      `${bs.length} balance-sheet, ${indexed.length + swept.length} gateway managers among ${candidates.managers.length} indexer poolManagers candidates + ${candidates.rampInstances.length} onOffRampManagers rows and the Gateway UpdateManager sweep`
     )
     this.row(
       'spoke.managers.balanceSheetGap',
@@ -3625,98 +3620,26 @@ export class MigrationPreCheck {
       'balance-sheet managers',
       'indexer poolManagers candidates re-read on-chain; completeness not provable on-chain'
     )
-    if (this.options.gatewayLogsFromBlock !== undefined) await this.gatewayManagerSweep(site, gw)
-    else
+    if (sweep instanceof Error) {
       this.row(
-        'spoke.managers.gatewayGap',
-        'gap',
+        'spoke.managers.gatewaySweepFailed',
+        'stop',
         section,
         'offboard',
         cid,
-        'idx',
+        'logs',
         'gateway managers',
-        "candidate-limited (no indexer entity); options.gatewayLogsFromBlock sweeps the v3.2 Gateway's UpdateManager logs"
+        `the v3.2 Gateway UpdateManager sweep failed (${sweep.message}), so the offboard input cannot be built: a live Gateway manager it misses would keep lifting the outgoing block`
       )
+    } else {
+      this.note(
+        'spoke.managers.gatewaySweep',
+        section,
+        cid,
+        `UpdateManager log sweep of the v3.2 Gateway from block ${sweep.fromBlock}: ${sweep.logs} logs for the pool, ${sweep.managers.length} live gateway managers`
+      )
+    }
     return bs
-  }
-
-  private async gatewayManagerSweep(site: PreCheckSite, offboardInput: readonly HexString[]) {
-    const section = 'spoke.managers'
-    const cid = site.centrifugeId
-    const fromBlock = this.options.gatewayLogsFromBlock!
-    // The code read at an old block needs an archive RPC; the sweep itself reads only logs.
-    const deployedBefore =
-      fromBlock === 0n ? false : await site.reader.hasCode(site.v32.gateway, fromBlock - 1n).catch(() => undefined)
-    if (deployedBefore === undefined) {
-      this.row(
-        'spoke.managers.gatewaySweepDeployUnchecked',
-        'gap',
-        section,
-        'offboard',
-        cid,
-        'logs',
-        'gateway managers',
-        `the v3.2 Gateway ${site.v32.gateway} deployment block could not be checked against gatewayLogsFromBlock ${fromBlock} (reading code at block ${fromBlock - 1n} failed; the RPC may not be an archive node), so the sweep may miss a manager set before it; use an archive RPC or sweep from the deployment block or earlier`
-      )
-    } else if (deployedBefore) {
-      this.row(
-        'spoke.managers.gatewaySweepAfterDeploy',
-        'gap',
-        section,
-        'offboard',
-        cid,
-        'logs',
-        'gateway managers',
-        `gatewayLogsFromBlock ${fromBlock} is after the v3.2 Gateway ${site.v32.gateway} was deployed, so the sweep misses a manager set before it; sweep from the deployment block or earlier`
-      )
-    }
-    const poolTopic = `0x${this.poolId.raw.toString(16).padStart(64, '0')}` as HexString
-    const [logs, control] = await Promise.all([
-      site.reader.logs({
-        address: site.v32.gateway,
-        topics: [topicOf('UpdateManager(uint64,address,bool)'), poolTopic],
-        fromBlock,
-      }),
-      site.reader.logs({ address: site.v32.gateway, topics: [topicOf('Rely(address)')], fromBlock }),
-    ])
-    const who = unique(
-      logs
-        .filter((log) => log.topics.length >= 3)
-        .map((log) => bytes32ToAddress(`0x${log.topics[2]!.slice(26)}` as HexString))
-    )
-    const live = who.length === 0 ? [] : await site.inputs.liveManagers(this.poolId, site.v32.gateway, who)
-    for (const manager of live) {
-      if (includes(offboardInput, manager)) continue
-      this.row(
-        'spoke.managers.liveGatewayManagerNotInOffboard',
-        'warn',
-        section,
-        'offboard',
-        cid,
-        'logs',
-        `gateway manager (log sweep) ${manager}`,
-        SWEEP_ONLY_GATEWAY_MANAGER
-      )
-    }
-    if (logs.length === 0 && control.length === 0) {
-      this.row(
-        'spoke.managers.gatewaySweepEmpty',
-        'gap',
-        section,
-        'offboard',
-        cid,
-        'logs',
-        'gateway managers',
-        `the UpdateManager sweep from block ${fromBlock} answered no log and the same range answers no Rely from the gateway either, so its zero is not a measurement; the set rests on the indexer candidates`
-      )
-      return
-    }
-    this.note(
-      'spoke.managers.gatewaySweep',
-      section,
-      cid,
-      `UpdateManager log sweep from block ${fromBlock}: ${logs.length} logs, ${live.length} live gateway managers`
-    )
   }
 
   private async spokeRamps(

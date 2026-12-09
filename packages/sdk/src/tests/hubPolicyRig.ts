@@ -221,6 +221,9 @@ export function sharePriceFixture(centrifuge: Centrifuge) {
     return network
   })
   sinon.stub(pool, 'activeNetworks').returns(thenable(networks) as any)
+  sinon
+    .stub(pool, '_networkReadings')
+    .returns(thenable(networks.map((network) => ({ network, state: 'active' }))) as any)
   return { pool, shareClasses }
 }
 

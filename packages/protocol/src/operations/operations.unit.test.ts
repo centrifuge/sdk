@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Abi } from "viem";
 import { ABIS_V3_2, ABIS_V3_3 } from "../abis";
 import {
+  FEED_ACTION_IDS,
   OPERATION_CATALOGUE,
   operationByAuditAction,
   operationByCall,
@@ -147,6 +148,18 @@ describe("lookups", () => {
     ]) {
       expect(operationByAuditAction(action)?.name).toBe(action);
     }
+  });
+
+  it("names the seven activity feed actions, each by its own id", () => {
+    expect(FEED_ACTION_IDS.map((id) => [id, operationById(id)?.name])).toEqual([
+      ["role_assigned", "Role assigned"],
+      ["role_changed", "Role changed"],
+      ["role_revoked", "Role revoked"],
+      ["nav_updated", "NAV update"],
+      ["orders_approved", "Order approval"],
+      ["orders_issued", "Share issue"],
+      ["orders_revoked", "Share revocation"],
+    ]);
   });
 
   it("returns null for anything unknown, and for hook calls and event kinds no entry carries yet", () => {

@@ -512,6 +512,10 @@ describe("query catalogue (core)", () => {
       "shareClassInvestors",
       "shareClassInvestor",
       "investorPositions",
+      "investorTokens",
+      "investorAmounts",
+      "investorOrderHistory",
+      "poolActivity",
       "poolInvestorTransactions",
       // Orders (redeem reads): the two aggregate entries that serve, and the
       // two per-investor ones that refuse because `account` is projected with
@@ -691,6 +695,145 @@ describe("query catalogue (core)", () => {
     // dropping the scope would return the address's holdings in every pool.
     expect(() =>
       catalogue.investorPositions.params.parse({ accountAddress }),
+    ).toThrow();
+  });
+
+  it("investorAmounts takes one to twenty canonical accounts in one pool", () => {
+    const account = {
+      centrifugeId: "1",
+      address: "0x000000000000000000000000000000000000dEaD",
+    };
+    const poolId = "281474976710657";
+    expect(
+      catalogue.investorAmounts.params.parse({ poolId, accounts: [account] }),
+    ).toEqual({ poolId, accounts: [account] });
+    expect(() =>
+      catalogue.investorAmounts.params.parse({ poolId, accounts: [] }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorAmounts.params.parse({
+        poolId,
+        accounts: Array.from({ length: 21 }, () => account),
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorAmounts.params.parse({
+        poolId,
+        accounts: [{ ...account, centrifugeId: "01" }],
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorAmounts.params.parse({ accounts: [account] }),
+    ).toThrow();
+  });
+
+  it("investorOrderHistory caps the page at 200 and takes a strict before cursor", () => {
+    const params = {
+      poolId: "281474976710657",
+      accounts: [
+        {
+          centrifugeId: "1",
+          address: "0x000000000000000000000000000000000000dEaD",
+        },
+      ],
+    };
+    const before = {
+      at: "2026-01-02T03:04:05.000000Z",
+      id: "0xab:1:SYNC_DEPOSIT",
+    };
+    expect(
+      catalogue.investorOrderHistory.params.parse({
+        ...params,
+        limit: 200,
+        before,
+      }),
+    ).toEqual({ ...params, limit: 200, before });
+    expect(() =>
+      catalogue.investorOrderHistory.params.parse({ ...params, limit: 201 }),
+    ).toThrow();
+    expect(() => catalogue.investorOrderHistory.params.parse(params)).toThrow();
+    expect(() =>
+      catalogue.investorOrderHistory.params.parse({
+        ...params,
+        limit: 10,
+        before: { at: "yesterday", id: "x" },
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorOrderHistory.params.parse({
+        ...params,
+        limit: 10,
+        before: { ...before, extra: 1 },
+      }),
+    ).toThrow();
+  });
+
+  it("investorTokens takes 1 to 100 pools and 1 to 5000 canonical accounts", () => {
+    const account = {
+      centrifugeId: "1",
+      address: "0x000000000000000000000000000000000000dEaD",
+    };
+    const poolIds = ["281474976710657"];
+    const accounts = (n: number) => Array.from({ length: n }, () => account);
+    expect(
+      catalogue.investorTokens.params.parse({
+        poolIds,
+        accounts: accounts(5000),
+      }).accounts,
+    ).toHaveLength(5000);
+    expect(() =>
+      catalogue.investorTokens.params.parse({
+        poolIds,
+        accounts: accounts(5001),
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorTokens.params.parse({ poolIds, accounts: [] }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorTokens.params.parse({
+        poolIds: [],
+        accounts: [account],
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorTokens.params.parse({
+        poolIds: Array.from({ length: 101 }, () => poolIds[0]),
+        accounts: [account],
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorTokens.params.parse({
+        poolIds: ["01"],
+        accounts: [account],
+      }),
+    ).toThrow();
+    expect(() =>
+      catalogue.investorTokens.params.parse({
+        poolIds,
+        accounts: [{ ...account, address: "0xdead" }],
+      }),
+    ).toThrow();
+  });
+
+  it("poolActivity takes 1 to 1000 pools, an optional share class and a limit up to 50", () => {
+    const poolIds = ["281474976710657"];
+    expect(catalogue.poolActivity.params.parse({ poolIds, limit: 50 })).toEqual(
+      { poolIds, limit: 50 },
+    );
+    expect(() =>
+      catalogue.poolActivity.params.parse({ poolIds, limit: 51 }),
+    ).toThrow();
+    expect(() => catalogue.poolActivity.params.parse({ poolIds })).toThrow();
+    expect(() =>
+      catalogue.poolActivity.params.parse({ poolIds: [], limit: 10 }),
+    ).toThrow();
+    expect(() =>
+      catalogue.poolActivity.params.parse({
+        poolIds,
+        tokenId: "not-a-token",
+        limit: 10,
+      }),
     ).toThrow();
   });
 

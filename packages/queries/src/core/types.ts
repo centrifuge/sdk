@@ -1303,6 +1303,70 @@ export interface InvestorPosition {
   updatedAt: string;
 }
 
+export interface InvestorAccount {
+  centrifugeId: string;
+  address: string;
+}
+
+export interface InvestorToken {
+  poolId: string;
+  tokenId: string;
+  symbol: string | null;
+  centrifugeId: string;
+  address: string;
+}
+
+export interface InvestorPendingInvest {
+  tokenId: string;
+  assetId: string;
+  pending: string;
+  queued: string;
+  assetDecimals: number;
+}
+
+export interface InvestorPendingRedeem {
+  tokenId: string;
+  assetId: string;
+  pending: string;
+  queued: string;
+  tokenDecimals: number;
+}
+
+export interface InvestorAmounts {
+  poolDecimals: number;
+  invested: string;
+  holdings: string;
+  pendingInvests: InvestorPendingInvest[];
+  pendingRedeems: InvestorPendingRedeem[];
+}
+
+export interface InvestorOrderHistoryItem {
+  id: string;
+  at: string;
+  type: string;
+  tokenId: string;
+  assetId: string | null;
+  tokenAmount: string | null;
+  currencyAmount: string | null;
+  tokenPrice: string | null;
+  txHash: string;
+}
+
+export interface InvestorOrderHistory {
+  items: InvestorOrderHistoryItem[];
+}
+
+export type PoolActivityAction =
+  "nav_updated" | "orders_approved" | "orders_issued" | "orders_revoked";
+
+export interface PoolActivityItem {
+  occurredAt: string;
+  poolId: string;
+  tokenId: string;
+  action: PoolActivityAction;
+  txHash: string | null;
+}
+
 /** One investor transaction (ledger row backing ingestion + statements). */
 export interface InvestorTransaction {
   poolId: string;
@@ -1323,6 +1387,8 @@ export interface InvestorTransaction {
   createdAtBlock: number;
   createdAtTxHash: string;
   createdAtLogIndex: number;
+  /** Asset id (uint128 decimal string) of the order's currency; null for rows that carry none, such as transfers. */
+  currencyAssetId: string | null;
   /** Joined currency-asset display info; null when the asset is unknown. */
   currencyAsset: { decimals: number; symbol: string | null } | null;
   /** Joined share-token display info; null when the token is unknown. */

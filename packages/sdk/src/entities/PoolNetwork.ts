@@ -1,11 +1,20 @@
 import { combineLatest, concat, defer, firstValueFrom, ignoreElements, map, of, switchMap } from 'rxjs'
-import { encodeAbiParameters, encodeFunctionData, maxUint128, parseAbi } from 'viem'
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  ContractFunctionZeroDataError,
+  encodeAbiParameters,
+  encodeFunctionData,
+  maxUint128,
+  parseAbi,
+} from 'viem'
 import {
   ABIS_V3_2,
   ABIS_V3_3,
   builders,
   encodeAccountingTokenMinterPayload,
   encodeAdapterFailoverStewardPayload,
+  encodeBaseTransferHookPayload,
   encodeShareTokenRegistrarPayload,
   encodeSyncManagerPayload,
   UnsupportedForProtocolVersionError,
@@ -29,6 +38,7 @@ import type { TransactionContext } from '../types/transaction.js'
 import { addMessageForEnabledTarget, assertCrosschainMessagingEnabled } from '../utils/crosschainHotfix.js'
 import { adapterIndexerNames, requireCopyableGlobalSet, type GlobalAdapterSet } from '../utils/adapters.js'
 import { addressesEqual } from '../utils/addresses.js'
+import { BatchGasLimitExceededError } from '../utils/gas.js'
 import { addressToBytes32, encode } from '../utils/index.js'
 import {
   isPoolWired,
@@ -123,6 +133,17 @@ function newestOnOffRamp<T extends { address: string; createdAtBlock: number }>(
     const [left, right] = [a.address.toLowerCase(), b.address.toLowerCase()]
     return left < right ? 1 : left > right ? -1 : 0
   })[0]
+}
+
+/** A share class to enable on a network, with the hook its token gets and the addresses made its hook managers. */
+export type ShareClassDeployment = {
+  id: ShareClassId
+  hook: HexString
+  /**
+   * Made hook managers of the new token in the same batch (v3.3 only, needs a hook). A hook manager calls the hook's
+   * `updateMember` and `freeze` directly. A share class already active on the network gets no grant.
+   */
+  hookManagers?: HexString[]
 }
 
 /**
@@ -285,6 +306,32 @@ export function requireRefundAddress(options: VaultWriteOptions, method: string)
 }
 
 /**
+ * The hook managers to grant per share class, lower-cased and deduplicated, checked before anything is built:
+ * a grant is a v3.3 `BaseTransferHook` call, so a v3.2 pool or a share class with no hook cannot take one.
+ */
+function hookManagersToGrant(
+  shareClasses: ShareClassDeployment[],
+  hubCtx: SdkProtocolContext
+): Map<string, HexString[]> {
+  const bySc = new Map<string, HexString[]>()
+  for (const sc of shareClasses) {
+    if (!sc.hookManagers?.length) continue
+    if (!isV3_3(hubCtx)) {
+      throw new UnsupportedForProtocolVersionError(
+        'deploy',
+        hubCtx.protocolVersion,
+        'a v3.2 hook manager is set by a ward with trustedCall'
+      )
+    }
+    if (addressesEqual(sc.hook, NULL_ADDRESS)) {
+      throw new Error(`Share class "${sc.id}" is deployed with no hook, so it cannot have hook managers`)
+    }
+    bySc.set(sc.id.raw, [...new Set(sc.hookManagers.map((m) => m.toLowerCase() as HexString))])
+  }
+  return bySc
+}
+
+/**
  * The one vault the backend's `deployVault` action can carry, or a refusal
  * naming which of the three shapes it cannot.
  *
@@ -292,7 +339,7 @@ export function requireRefundAddress(options: VaultWriteOptions, method: string)
  * rather than a silent fallback to `LocalBuild`.
  */
 function requireSingleDeployableVault(
-  shareClasses: { id: ShareClassId; hook: HexString }[],
+  shareClasses: ShareClassDeployment[],
   vaults: { shareClassId: ShareClassId; assetId: AssetId; kind: 'async' | 'syncDeposit'; factory?: HexString }[]
 ) {
   if (shareClasses.length > 0) {
@@ -1307,7 +1354,7 @@ export class PoolNetwork extends Entity {
    * unmigrated action behaving exactly as it does in public mode, not a
    * decision.
    */
-  deployShareClasses(shareClasses: { id: ShareClassId; hook: HexString }[]) {
+  deployShareClasses(shareClasses: ShareClassDeployment[]) {
     return this.deploy(shareClasses, [])
   }
 
@@ -1404,7 +1451,7 @@ export class PoolNetwork extends Entity {
    * rather than overwrite it.
    */
   deploy(
-    shareClasses: { id: ShareClassId; hook: HexString }[],
+    shareClasses: ShareClassDeployment[],
     vaults: {
       shareClassId: ShareClassId
       assetId: AssetId
@@ -1730,7 +1777,7 @@ export class PoolNetwork extends Entity {
   }
 
   #deployLocal(
-    shareClasses: { id: ShareClassId; hook: HexString }[],
+    shareClasses: ShareClassDeployment[],
     vaults: {
       shareClassId: ShareClassId
       assetId: AssetId
@@ -1744,6 +1791,7 @@ export class PoolNetwork extends Entity {
       assertCrosschainMessagingEnabled(self.centrifugeId)
 
       const refundAddress = options.refundAddress ?? ctx.signingAddress
+      const hookManagersBySc = hookManagersToGrant(shareClasses, await self._root.protocolContext(self.pool.id))
       const deployState = await self.#deployState()
       const { hubContext: hubCtx, spokeContext: spokeCtx } = deployState
       const v3_3 = isV3_3(hubCtx)
@@ -1924,6 +1972,7 @@ export class PoolNetwork extends Entity {
       }
 
       const enabledShareClasses = new Set(details.activeShareClasses.map((sc) => sc.id.raw))
+      let grants = 0
 
       for (const sc of shareClasses) {
         if (details.activeShareClasses.some((activeSc) => activeSc.id.equals(sc.id.raw))) {
@@ -1963,6 +2012,25 @@ export class PoolNetwork extends Entity {
               })
             )
             messageTypes.push(messageV3_3(MessageTypeV3_3.ManagerCallFromHub, self.pool.id))
+          }
+          // `BaseTransferHook.fromHub` reverts until the token exists, so each grant follows the token and its hook.
+          for (const manager of hookManagersBySc.get(sc.id.raw) ?? []) {
+            batch.push(
+              encodeHubManagerCall(hubCtx, {
+                centrifugeId: self.centrifugeId,
+                target: sc.hook,
+                payload: encodeBaseTransferHookPayload({
+                  kind: 'updateHookManager',
+                  scId: sc.id.raw,
+                  manager,
+                  canManage: true,
+                }),
+                label: 'BaseTransferHook.UpdateHookManager',
+                refund: refundAddress,
+              })
+            )
+            messageTypes.push(messageV3_3(MessageTypeV3_3.ManagerCallFromHub, self.pool.id))
+            grants++
           }
           continue
         }
@@ -2099,34 +2167,45 @@ export class PoolNetwork extends Entity {
         throw new Error('No share classes / vaults to deploy')
       }
 
-      if (setAdapters !== null && v3_3) {
-        yield* sendCallsInOrder('Deploy share classes and vaults', ctx, [
-          {
-            title: 'Set pool adapters',
-            contract: hub,
-            policy: { poolId: self.pool.id },
-            data: [setAdapters],
-            messages: { [self.centrifugeId]: setAdaptersMessages },
-          },
-          {
-            title: 'Deploy share classes and vaults',
-            contract: hub,
-            policy: { poolId: self.pool.id },
-            data: batch,
-            messages: { [self.centrifugeId]: messageTypes },
-            pendingPoolAdapters,
-          },
-        ])
-        return
-      }
+      try {
+        if (setAdapters !== null && v3_3) {
+          yield* sendCallsInOrder('Deploy share classes and vaults', ctx, [
+            {
+              title: 'Set pool adapters',
+              contract: hub,
+              policy: { poolId: self.pool.id },
+              data: [setAdapters],
+              messages: { [self.centrifugeId]: setAdaptersMessages },
+            },
+            {
+              title: 'Deploy share classes and vaults',
+              contract: hub,
+              policy: { poolId: self.pool.id },
+              data: batch,
+              messages: { [self.centrifugeId]: messageTypes },
+              pendingPoolAdapters,
+            },
+          ])
+          return
+        }
 
-      yield* wrapTransaction('Deploy share classes and vaults', ctx, {
-        data: batch,
-        contract: hub,
-        policy: { poolId: self.pool.id },
-        messages: { [self.centrifugeId]: messageTypes },
-        ...(setAdaptersInBatch ? { pendingPoolAdapters } : {}),
-      })
+        yield* wrapTransaction('Deploy share classes and vaults', ctx, {
+          data: batch,
+          contract: hub,
+          policy: { poolId: self.pool.id },
+          messages: { [self.centrifugeId]: messageTypes },
+          ...(setAdaptersInBatch ? { pendingPoolAdapters } : {}),
+        })
+      } catch (error) {
+        if (grants > 0 && error instanceof BatchGasLimitExceededError) {
+          throw new Error(
+            `${error.message}: the batch carries ${grants} hook manager grant${grants === 1 ? '' : 's'}, one ` +
+              `message each. Deploy with fewer hookManagers and grant the rest with shareClass.updateHookManager().`,
+            { cause: error }
+          )
+        }
+        throw error
+      }
     }, this.pool.centrifugeId)
   }
 
@@ -2449,7 +2528,10 @@ export class PoolNetwork extends Entity {
                 args: [this.pool.id.raw, scId.raw],
               })
               return address.toLowerCase() as HexString
-            } catch {
+            } catch (error) {
+              // Only the contract's own answer means "no such share token". A transport failure
+              // (timeout, rate limit) says nothing about it and must not read as "not deployed".
+              if (!answeredByContract(error)) throw error
               if (throwOnNullAddress) {
                 throw new Error(
                   `Share class ${scId} not found for pool ${this.pool.id} on centrifuge network ${this.centrifugeId}`
@@ -2496,4 +2578,10 @@ export class PoolNetwork extends Entity {
       )
     )
   }
+}
+
+/** True when a read failed because the contract reverted or returned nothing, not because the call did not reach it. */
+function answeredByContract(error: unknown): boolean {
+  if (!(error instanceof BaseError)) return false
+  return !!error.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ContractFunctionZeroDataError)
 }

@@ -19,7 +19,10 @@ import type {
   EpochRedeemOrder,
   HoldingEscrow,
   HoldingEscrowSnapshot,
+  InvestorAmounts,
+  InvestorOrderHistory,
   InvestorPosition,
+  InvestorToken,
   InvestorTransaction,
   MerkleProofManager,
   OffRampAddress,
@@ -27,6 +30,7 @@ import type {
   OnOffRampManager,
   OnRampAsset,
   Pool,
+  PoolActivityItem,
   PoolAdapter,
   PoolManager,
   ShareClass,
@@ -188,6 +192,12 @@ const crosschainIncludesParam = z
   })
   .strict()
   .default({});
+
+const investorAccountParam = z
+  .object({ centrifugeId: centrifugeIdParam, address: addressParam })
+  .strict();
+
+const investorAccountsParam = z.array(investorAccountParam).min(1).max(20);
 
 /** Page size with a defensive ceiling; adapters never return unbounded pages. */
 const limitParam = z.number().int().positive().max(1000).default(100);
@@ -1242,6 +1252,55 @@ export const catalogue = {
         accountAddress: addressParam,
         limit: limitParam,
         offset: z.number().int().nonnegative().default(0),
+      })
+      .strict(),
+  ),
+
+  investorAmounts: defineQuery<InvestorAmounts | null>()(
+    "investorAmounts",
+    z
+      .object({
+        poolId: poolIdParam,
+        accounts: investorAccountsParam,
+      })
+      .strict(),
+  ),
+
+  investorOrderHistory: defineQuery<InvestorOrderHistory>()(
+    "investorOrderHistory",
+    z
+      .object({
+        poolId: poolIdParam,
+        accounts: investorAccountsParam,
+        before: z
+          .object({
+            at: z.string().datetime({ offset: true }),
+            id: z.string().min(1),
+          })
+          .strict()
+          .optional(),
+        limit: z.number().int().positive().max(200),
+      })
+      .strict(),
+  ),
+
+  investorTokens: defineQuery<InvestorToken[]>()(
+    "investorTokens",
+    z
+      .object({
+        poolIds: z.array(poolIdParam).min(1).max(100),
+        accounts: z.array(investorAccountParam).min(1).max(5000),
+      })
+      .strict(),
+  ),
+
+  poolActivity: defineQuery<PoolActivityItem[]>()(
+    "poolActivity",
+    z
+      .object({
+        poolIds: z.array(poolIdParam).min(1).max(1000),
+        tokenId: tokenIdParam.optional(),
+        limit: z.number().int().positive().max(50),
       })
       .strict(),
   ),
