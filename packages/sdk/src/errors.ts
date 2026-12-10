@@ -2,7 +2,7 @@ import type { GateVerdict, MigrationAction, SpokeGateState } from '@centrifuge/p
 import { DataSourceResponseError, displayUrl } from '@centrifuge/queries/core'
 import type { HexString } from './types/index.js'
 import type { BridgeLimit } from './utils/bridgeLimit.js'
-import type { CentrifugeId } from './utils/types.js'
+import type { CentrifugeId, PoolId } from './utils/types.js'
 
 /**
  * Base class of the SDK's typed error hierarchy. Every error the SDK throws by
@@ -339,6 +339,43 @@ export class RepayBatchError extends CentrifugeError {
 }
 
 /**
+ * Why an asset cannot be registered: the pool is not on v3.3 on the chain (`poolNotOnV3_3`), because its hub is on
+ * v3.2, its migration is not activated or has not onboarded the chain yet, or a registration without a pool went to a
+ * v3.2 Spoke that reverted `AssetRegistrationClosed` (`closedOnV3_2`).
+ */
+export type AssetRegistrationRefusal = 'poolNotOnV3_3' | 'closedOnV3_2'
+
+/**
+ * An asset cannot be registered: each chain's v3.3 launch closed asset registration on its v3.2 Spoke, whose sender
+ * reverts `AssetRegistrationClosed`. `poolNotOnV3_3` is raised before signing; the pool migrates, or finishes its
+ * migration onto the chain, then registers. `closedOnV3_2` maps the revert of a registration without a pool, sent
+ * with an address book whose newest version for the chain is still v3.2. Constructing one gives the SDK's message.
+ */
+export class AssetRegistrationClosedError extends CentrifugeError {
+  override name = 'AssetRegistrationClosedError'
+  /** Why the asset cannot be registered. */
+  readonly reason: AssetRegistrationRefusal
+  /** The chain the asset would be registered from. */
+  readonly centrifugeId: CentrifugeId
+  /** The pool the asset was registered for, for `poolNotOnV3_3`. */
+  readonly poolId: string | undefined
+  constructor(
+    details:
+      | { reason: 'poolNotOnV3_3'; centrifugeId: CentrifugeId; poolId: PoolId | string }
+      | { reason: 'closedOnV3_2'; centrifugeId: CentrifugeId }
+  ) {
+    super(
+      details.reason === 'poolNotOnV3_3'
+        ? `Pool ${details.poolId} is not on protocol v3.3 on centrifugeId ${details.centrifugeId}, and asset registration on v3.2 closed when that chain launched v3.3. Migrate the pool, or finish its migration onto that chain, then register the asset.`
+        : `Asset registration on protocol v3.2 closed when centrifugeId ${details.centrifugeId} launched v3.3. Register the asset with an address book that lists the chain's v3.3 deployment.`
+    )
+    this.reason = details.reason
+    this.centrifugeId = details.centrifugeId
+    this.poolId = details.reason === 'poolNotOnV3_3' ? details.poolId.toString() : undefined
+  }
+}
+
+/**
  * A hub policy was asked for on a chain whose address book lists no `StdHubPolicyFactory`, so there is no address to
  * preview or deploy it at. Raised before anything is signed. A policy that already exists can still be installed.
  */
@@ -655,5 +692,26 @@ export class PolicyRootMismatchError extends CentrifugeError {
     this.recordedRoot = details.recordedRoot
     this.unknownLeaves = details.unknownLeaves
     this.policyUpdatedAt = details.policyUpdatedAt
+  }
+}
+
+/**
+ * A share price update could not tell, for some networks, whether the pool is active there or
+ * whether the share class is deployed: the RPC read failed or timed out. Sending anyway would
+ * leave those networks on the old price while the transaction looks complete.
+ *
+ * Retry, skip the networks with `skipNetworks`, or pass `requireAllNetworks: false` to send to
+ * the networks that did answer. `centrifugeIds` names the unreadable ones.
+ */
+export class UnreadableNetworksError extends CentrifugeError {
+  override name = 'UnreadableNetworksError'
+  readonly centrifugeIds: CentrifugeId[]
+  constructor(centrifugeIds: CentrifugeId[]) {
+    super(
+      `Cannot tell whether the share price reaches network ${centrifugeIds.join(', ')}: its RPC failed or took over 5 s. ` +
+        `The price would reach only the other networks. Retry, skip the network with { skipNetworks }, ` +
+        `or pass { requireAllNetworks: false } to send to the networks that answered.`
+    )
+    this.centrifugeIds = centrifugeIds
   }
 }

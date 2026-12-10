@@ -1,8 +1,11 @@
 export {
   AUDIT_ACTION_IDS,
   AUDIT_ACTION_NAMES,
+  FEED_ACTION_IDS,
+  FEED_ACTION_NAMES,
   OPERATION_CATALOGUE,
   type AuditActionId,
+  type FeedActionId,
 } from "./catalogue";
 export {
   operationByAuditAction,

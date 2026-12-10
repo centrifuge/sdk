@@ -120,6 +120,24 @@ describe("v3.3 ABI set", () => {
     expect(abis.PoolEscrowFactory).toBe(ABIS_V3_3.EscrowFactory);
   });
 
+  it("answers the v3.3 SpokeRegistry ABI under its own name", () => {
+    const abis = getContractAbis(PROTOCOL_VERSION_V3_3);
+    expect(abis.SpokeRegistry).toBe(ABIS_V3_3.SpokeRegistry);
+    const reads = abis.SpokeRegistry.filter(
+      (item) => item.type === "function",
+    ).map((item) => item.name);
+    expect(reads).toEqual(
+      expect.arrayContaining([
+        "assetToId",
+        "idToAsset",
+        "pricePoolPerAsset",
+        "requestManager",
+        "isLinked",
+        "manager",
+      ]),
+    );
+  });
+
   it("throws on reading a contract v3.3 deleted", () => {
     const abis = getContractAbis(PROTOCOL_VERSION_V3_3);
     expect(() => abis.BalanceSheet).toThrow(UnsupportedForProtocolVersionError);

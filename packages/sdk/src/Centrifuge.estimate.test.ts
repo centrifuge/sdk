@@ -89,6 +89,38 @@ describe('Centrifuge._estimate', () => {
     expect(protocolContext.firstCall.args[0]).to.deep.equal({ poolId, centrifugeId: 1 })
   })
 
+  it('prices an asset registration for a pool on the sending chain’s v3.3 context, which a spoke not yet onboarded does not resolve for the pool', async () => {
+    const centrifuge = new Centrifuge({ environment: 'testnet' })
+    const protocolContext = sinon
+      .stub(centrifuge as any, 'protocolContext')
+      .returns(of({ gasService: randomAddress(), multiAdapter: randomAddress(), contractAbis: ABIS_V3_2 } as any))
+    sinon.stub(centrifuge as any, 'getClient').returns(of({ readContract: sinon.stub().resolves(1n) } as any))
+
+    await centrifuge._estimate(2, 1, messageV3_3(MessageTypeV3_3.RegisterAsset, poolId)).then(
+      () => undefined,
+      () => undefined
+    )
+
+    expect(protocolContext.firstCall.args[0]).to.deep.equal({ centrifugeId: 2, protocolVersion: '3.3' })
+  })
+
+  it('keeps the estimates of two pools apart, since each pool can price on another version', async () => {
+    const centrifuge = new Centrifuge({ environment: 'testnet' })
+    const protocolContext = sinon
+      .stub(centrifuge as any, 'protocolContext')
+      .returns(of({ gasService: randomAddress(), multiAdapter: randomAddress(), contractAbis: ABIS_V3_2 } as any))
+    sinon.stub(centrifuge as any, 'getClient').returns(of({ readContract: sinon.stub().resolves(1n) } as any))
+    const other = PoolId.from(1, 2)
+
+    await centrifuge._estimate(2, 1, { type: MessageType.NotifyPool, poolId })
+    await centrifuge._estimate(2, 1, { type: MessageType.NotifyPool, poolId: other })
+
+    expect(protocolContext.getCalls().map((call) => call.args[0])).to.deep.equal([
+      { poolId, centrifugeId: 2 },
+      { poolId: other, centrifugeId: 2 },
+    ])
+  })
+
   function v3_3Route(centrifuge: Centrifuge) {
     sinon.stub(centrifuge as any, 'protocolContext').returns(
       of({

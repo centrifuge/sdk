@@ -203,10 +203,28 @@ describe('Pool.executeAuthorizations', () => {
       ])
     })
 
+    it('lets the caller notify only the networks that answer, so a matured group is not lost to one slow chain', async () => {
+      const subject = sharePriceRig()
+      subject.chain.installed = true
+      const update = encodeFunctionData({
+        abi: hubAbi,
+        functionName: 'updateSharePrice',
+        args: [pool33Id.raw, scId33.raw, 10n ** 18n, 1_700_000_000n],
+      })
+      const read = sinon.spy(ShareClass.prototype, '_notifySharePriceNetworks')
+
+      await subject.pool.executeAuthorizations([update], { requireAllNetworks: false })
+      await subject.pool.executeAuthorizations([update])
+
+      expect(read.firstCall.args).to.deep.equal([[], false])
+      expect(read.secondCall.args).to.deep.equal([[], true])
+    })
+
     it('notifies no network when the share class is deployed on none', async () => {
       const bare = rig()
       const pool = new Pool(bare.centrifuge, pool33Id)
       sinon.stub(pool, 'activeNetworks').returns(thenable([]) as any)
+      sinon.stub(pool, '_networkReadings').returns(thenable([]) as any)
       bare.chain.installed = true
       const update = encodeFunctionData({
         abi: hubAbi,

@@ -78,6 +78,8 @@ import { AssetId, CentrifugeId, PoolId, ShareClassId } from '../utils/types.js'
 import type { MarketplaceWorkflow } from '../types/workflow.js'
 import type { PoolActionName } from '../tx/TxStrategy.js'
 import type { MigrationGateAnswer } from '../utils/migrationGate.js'
+
+type NetworkReadingState = 'active' | 'inactive' | 'unreadable'
 import {
   computeWorkflowGroupScriptHashes,
   resolveWorkflowShareClassId,
@@ -167,7 +169,7 @@ import {
 } from './migrationSettleRead.js'
 import { nextActionOf, type MigrationNextAction, type MigrationPlan, type MigrationPlanEntry } from './MigrationPlan.js'
 import { migrationInputsKey, type MigrationHubInputs, type MigrationInputsOptions, type MigrationSpokeInputs } from './MigrationInputs.js'
-import { PoolNetwork } from './PoolNetwork.js'
+import { PoolNetwork, type ShareClassDeployment } from './PoolNetwork.js'
 import { PoolReports } from './Reports/PoolReports.js'
 import { ShareClass } from './ShareClass.js'
 import {
@@ -594,7 +596,7 @@ export class Pool extends Entity {
   deployToNetworks(
     deployments: {
       centrifugeId: CentrifugeId
-      shareClasses: { id: ShareClassId; hook: HexString }[]
+      shareClasses: ShareClassDeployment[]
     }[]
   ) {
     if (!deployments.length) {
@@ -643,28 +645,47 @@ export class Pool extends Entity {
 
   /**
    * Get the networks where a pool is active. It doesn't mean that any vaults are deployed there necessarily.
+   *
+   * A network whose read fails or takes over 5 s counts as inactive here. A caller that must not
+   * mistake a failed read for an inactive network reads {@link Pool._networkReadings}.
    */
   activeNetworks() {
     return this._query(['poolActiveNetworks', this.id.toString()], () => {
-      return this.networks().pipe(
-        switchMap((networks) => {
-          if (networks.length === 0) return of([])
-
-          return combineLatest(
-            networks.map((network) =>
-              network.isActive().pipe(
-                // Because this is fetching from multiple networks and we're waiting on all of them before returning a value,
-                // we want a timeout in case one of the endpoints is too slow
-                timeout({ first: 5000 }),
-                catchError(() => {
-                  return of(false)
-                })
-              )
-            )
-          ).pipe(map((isActive) => networks.filter((_, index) => isActive[index])))
-        })
+      return this._networkReadings().pipe(
+        map((readings) => readings.filter(({ state }) => state === 'active').map(({ network }) => network))
       )
     })
+  }
+
+  /**
+   * Every network of the pool with what its `isActive` read answered: `unreadable` when the read
+   * failed or took over 5 s, which is not the same as `inactive`.
+   * @internal
+   */
+  _networkReadings() {
+    // No cache key: every call reads again. A keyed query hands the next caller the last answer, a failed read
+    // included, for as long as anything (the app keeps `activeNetworks()` subscribed) stays subscribed to it.
+    return this._query(
+      null,
+      () =>
+        this.networks().pipe(
+          switchMap((networks) => {
+            if (networks.length === 0) return of([])
+
+            return combineLatest(
+              networks.map((network) =>
+                network.isActive().pipe(
+                  // Because this is fetching from multiple networks and we're waiting on all of them before returning a value,
+                  // we want a timeout in case one of the endpoints is too slow
+                  timeout({ first: 5000 }),
+                  map((isActive): NetworkReadingState => (isActive ? 'active' : 'inactive')),
+                  catchError(() => of<NetworkReadingState>('unreadable'))
+                )
+              )
+            ).pipe(map((states) => networks.map((network, index) => ({ network, state: states[index]! }))))
+          })
+        )
+    )
   }
 
   async #pinnedDefinitionDrift(entry: WorkflowPolicyEntry, workflow: MarketplaceWorkflow): Promise<string | null> {
@@ -2424,6 +2445,10 @@ export class Pool extends Entity {
    * @param datas - The calldata of each call of the group, at least one, none twice: `built.calls[i].data` of a
    * `centrifuge.buildOnly(...)` of an SDK entity, for a call of this pool. A `multicall` wrapper and a function no entity
    * builds are refused.
+   * @param options.requireAllNetworks - A share price update of the group notifies the networks the share class is
+   * deployed on, read when this runs. When one cannot be read, this throws {@link UnreadableNetworksError} (default
+   * `true`); with `false` it notifies the networks that answered. An authorization expires, so a caller that cannot
+   * wait for the network to answer sends without it, and notifies it later with a share price update.
    * @throws UnsupportedForProtocolVersionError on a pool that runs protocol v3.2, which has no policies.
    * @throws Error before anything is read when `datas` is empty, an entry repeats, an entry is not a call of the v3.3
    * Hub for this pool that an SDK entity builds, it carries a local value or extra gas the SDK cannot send, the group
@@ -2435,7 +2460,7 @@ export class Pool extends Entity {
    * @throws Error after the pool's version is read when the messages of a call cannot be derived, and when a call sends
    * a message to a chain whose cross-chain messaging is disabled.
    */
-  executeAuthorizations(datas: HexString[]) {
+  executeAuthorizations(datas: HexString[], options: { requireAllNetworks?: boolean } = {}) {
     const self = this
     return this._transact(async function* (ctx) {
       const title = 'Execute authorizations'
@@ -2444,7 +2469,7 @@ export class Pool extends Entity {
       const hubCtx = await self.#hubPolicyContext('Pool.executeAuthorizations')
       await assertGroupInstalls('Pool.executeAuthorizations', self, hubCtx, ctx.publicClient, parsed)
       const group = describeGroup(self, hubCtx, parsed)
-      const plan = await planGroup(self._root, self, hubCtx, ctx.signingAddress, group)
+      const plan = await planGroup(self._root, self, hubCtx, ctx.signingAddress, group, options.requireAllNetworks)
       const calls = plan.calls.map(({ data }) => data)
 
       if (plan.setAdapters.length === 0) {

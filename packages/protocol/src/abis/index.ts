@@ -104,8 +104,44 @@ export function getInstanceAbi(
  */
 export type ContractAbis = typeof ABIS_V3_2;
 
+/**
+ * The ABIs a protocol context carries: {@link ContractAbis} plus
+ * `SpokeRegistry`, the v3.3 registry the spoke's asset and request-manager
+ * reads moved to. Reading `SpokeRegistry` on a v3.2 set throws
+ * {@link UnsupportedForProtocolVersionError}. A parameter that only encodes
+ * takes {@link ContractAbis}, so `ABIS_V3_2` still fits it.
+ */
+export type ContextContractAbis = ContractAbis & {
+  readonly SpokeRegistry: ContractAbisV3_3["SpokeRegistry"];
+};
+
 /** Typed v3.3 contract ABIs, keyed by contract name. */
 export type ContractAbisV3_3 = typeof ABIS_V3_3;
+
+/** Makes `name` a key whose read throws: the contract does not exist on `version`. */
+function defineUnsupported(
+  view: Record<string, unknown>,
+  name: string,
+  version: ProtocolVersion,
+): void {
+  Object.defineProperty(view, name, {
+    enumerable: false,
+    get() {
+      throw new UnsupportedForProtocolVersionError(
+        `ContractAbis.${name}`,
+        version,
+        `${name} does not exist on protocol v${version}`,
+      );
+    },
+  });
+}
+
+/** The v3.2 ABIs, with `SpokeRegistry`, a v3.3 contract, refused on read. */
+const CONTRACT_ABIS_V3_2: ContextContractAbis = (() => {
+  const view: Record<string, unknown> = { ...ABIS_V3_2 };
+  defineUnsupported(view, "SpokeRegistry", PROTOCOL_VERSION_V3_2);
+  return Object.freeze(view) as unknown as ContextContractAbis;
+})();
 
 /** v3.2 contract names whose v3.3 contract was renamed with the same surface the SDK uses. */
 const RENAMED_IN_V3_3: Readonly<Record<string, keyof ContractAbisV3_3>> = {
@@ -125,35 +161,27 @@ const RENAMED_IN_V3_3: Readonly<Record<string, keyof ContractAbisV3_3>> = {
  * goes through a builder or {@link ABIS_V3_3}. Reading a contract v3.3
  * deleted (`BalanceSheet`, `VaultRegistry`, the merkle-proof manager) throws
  * {@link UnsupportedForProtocolVersionError}, so a missed site fails at the
- * read instead of encoding against nothing.
+ * read instead of encoding against nothing. `SpokeRegistry` keeps its own name.
  */
-const CONTRACT_ABIS_V3_3_BY_V3_2_NAME: ContractAbis = (() => {
+const CONTRACT_ABIS_V3_3_BY_V3_2_NAME: ContextContractAbis = (() => {
   const view: Record<string, unknown> = {};
   for (const name of Object.keys(ABIS_V3_2)) {
     const v3_3Name = RENAMED_IN_V3_3[name] ?? name;
     if (v3_3Name in ABIS_V3_3) {
       view[name] = ABIS_V3_3[v3_3Name as keyof ContractAbisV3_3];
     } else {
-      Object.defineProperty(view, name, {
-        enumerable: false,
-        get() {
-          throw new UnsupportedForProtocolVersionError(
-            `ContractAbis.${name}`,
-            PROTOCOL_VERSION_V3_3,
-            `${name} does not exist on protocol v3.3`,
-          );
-        },
-      });
+      defineUnsupported(view, name, PROTOCOL_VERSION_V3_3);
     }
   }
-  return Object.freeze(view) as unknown as ContractAbis;
+  view.SpokeRegistry = ABIS_V3_3.SpokeRegistry;
+  return Object.freeze(view) as unknown as ContextContractAbis;
 })();
 
 /** Typed contract ABIs keyed by protocol version. */
 export const CONTRACT_ABIS_BY_VERSION: Readonly<
-  Record<ProtocolVersion, ContractAbis>
+  Record<ProtocolVersion, ContextContractAbis>
 > = {
-  [PROTOCOL_VERSION_V3_2]: ABIS_V3_2,
+  [PROTOCOL_VERSION_V3_2]: CONTRACT_ABIS_V3_2,
   [PROTOCOL_VERSION_V3_3]: CONTRACT_ABIS_V3_3_BY_V3_2_NAME,
 };
 
@@ -164,9 +192,9 @@ export const CONTRACT_ABIS_BY_VERSION: Readonly<
 export function getContractAbis(
   protocolVersion: ProtocolVersion,
   abis: Readonly<
-    Record<ProtocolVersion, ContractAbis>
+    Record<ProtocolVersion, ContextContractAbis>
   > = CONTRACT_ABIS_BY_VERSION,
-): ContractAbis {
+): ContextContractAbis {
   const set = abis[protocolVersion];
   if (!set) {
     throw new UnknownProtocolVersionError(protocolVersion);

@@ -11,12 +11,14 @@ import {
   zeroAddress,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { ABIS_V3_2 as ABI } from '@centrifuge/protocol'
+import { ABIS_V3_2 as ABI, ABIS_V3_3, encodeOnOffRampPayload, resolveProtocolContext } from '@centrifuge/protocol'
 import { Centrifuge } from '../Centrifuge.js'
+import { AssetRegistrationClosedError } from '../errors.js'
 import { stubChain, stubProjectedPools } from '../tests/utils.js'
 import { MessageType } from '../types/transaction.js'
 import { toAccountingTokenId } from '../utils/accountingToken.js'
 import { addressToBytes32, encode } from '../utils/index.js'
+import { encodeHubManagerCall } from '../utils/protocolVersion.js'
 import { makeThenable } from '../utils/rx.js'
 import { AssetId, PoolId, ShareClassId } from '../utils/types.js'
 import { OnOffRampManager } from './OnOffRampManager.js'
@@ -71,6 +73,7 @@ function registerAssetLog(assetId: AssetId, tokenId: bigint, address: `0x${strin
 
 function createSubject({
   hubChain = hubCentrifugeId,
+  hubVersion = '3.2' as '3.2' | '3.3',
   spokeVersion = 'v3.2' as 'v3.2' | 'v3.3',
   mode = 'build' as 'build' | 'sign',
   spokeContext = { spoke, onOffRampFactory: factory, accountingToken } as Record<string, unknown>,
@@ -86,6 +89,7 @@ function createSubject({
   spokeReportsRegistration = true,
 }: {
   hubChain?: number
+  hubVersion?: '3.2' | '3.3'
   spokeVersion?: 'v3.2' | 'v3.3'
   // 'build' yields the raw hub batch, as buildOnly and batches do; 'sign' sends it.
   mode?: 'build' | 'sign'
@@ -112,6 +116,22 @@ function createSubject({
       [withdrawTokenId, withdrawAccountingAssetId],
       [depositTokenId, depositAccountingAssetId],
     ])
+
+  // A v3.3 hub encodes through the protocol's builders, which need the pool's resolved context. The calldata does not
+  // depend on the chain's addresses, so a chain testnet deploys v3.3 on stands in for the ramp chain.
+  const hubContext =
+    hubVersion === '3.3'
+      ? {
+          hub,
+          hubRegistry,
+          protocolVersion: '3.3',
+          contractAbis: ABIS_V3_3,
+          context: resolveProtocolContext(poolId.raw.toString(), '3.3', {
+            environment: 'testnet',
+            centrifugeId: hubCentrifugeId,
+          }),
+        }
+      : { hub, hubRegistry, protocolVersion: '3.2', contractAbis: ABI }
 
   const client = {
     readContract: sinon.stub().callsFake(async ({ address, functionName, args }: ReadArgs) => {
@@ -171,7 +191,7 @@ function createSubject({
   const root: any = {
     _query: (_keys: unknown, callback: () => unknown) => callback(),
     protocolContext: sinon.stub().callsFake(async (target: unknown) => {
-      if (target instanceof PoolId) return { hub, hubRegistry, protocolVersion: '3.2', contractAbis: ABI }
+      if (target instanceof PoolId) return hubContext
       if (typeof target === 'number') return { hub, protocolVersion: '3.2', contractAbis: ABI }
       return spokeVersion === 'v3.3'
         ? { contractAbis: ABI, ...spokeContext, protocolVersion: '3.3', spokeRegistry }
@@ -233,9 +253,20 @@ function createSubject({
       functionName: 'updateContract',
       args: [poolId.raw, scId.raw, rampCentrifugeId, addressToBytes32(ramp), payload, 0n, signingAddress],
     })
+  // The hub call that enables `receiver` for the withdraw accounting token, in the hub's encoding.
+  const offrampCall = () =>
+    hubVersion === '3.3'
+      ? encodeHubManagerCall(hubContext as any, {
+          centrifugeId: rampCentrifugeId,
+          target: ramp,
+          payload: encodeOnOffRampPayload({ kind: 'offramp', assetId: usdcAssetId.toString(), receiver, enabled: true }),
+          label: 'OnOffRamp.offramp',
+          refund: signingAddress,
+        })
+      : updateContractCall(offrampPayload)
   const notifyAssetPriceCall = (assetId: AssetId) =>
     encodeFunctionData({
-      abi: ABI.Hub,
+      abi: hubContext.contractAbis.Hub,
       functionName: 'notifyAssetPrice',
       args: [poolId.raw, scId.raw, assetId.raw, signingAddress],
     })
@@ -259,6 +290,7 @@ function createSubject({
     withdrawTokenId,
     depositTokenId,
     updateContractCall,
+    offrampCall,
     notifyAssetPriceCall,
     pricedMessages,
   }
@@ -286,6 +318,8 @@ function multicallOf(data: `0x${string}`) {
 }
 
 const offrampPayload = encode([2, usdcAssetId.raw, receiver, true])
+// A pool fully on v3.3, the only one whose ramp can register its accounting token.
+const v33 = { hubVersion: '3.3', spokeVersion: 'v3.3' } as const
 const onrampPayload = encode([0, usdcAssetId.raw, true])
 
 describe('OnOffRampManager accounting-token price notification', () => {
@@ -324,13 +358,14 @@ describe('OnOffRampManager accounting-token price notification', () => {
 
     for (const method of ['setAsset', 'setReceiver'] as const) {
       it(`${method} rejects an unregistered token before building an update without its price`, async () => {
-        const s = createSubject({ registered: new Map() })
+        const s = createSubject({ hubVersion: '3.3', spokeVersion: 'v3.3', registered: new Map() })
         const tx =
           method === 'setAsset' ? s.manager.setAsset(usdcAssetId) : s.manager.setReceiver(usdcAssetId, receiver)
 
         const error = await rejection(tx)
 
-        expect(error.message).to.contain('Register it with registerAsset before building or batching')
+        expect(error.message).to.contain('Register it with registerAsset, passing the pool')
+        expect(error.message).to.contain('before building or batching')
         expect(s.registerAsset.called).to.equal(false)
         expect(s.sent).to.have.length(0)
         expect(s.isPoolManager.called).to.equal(false)
@@ -421,6 +456,41 @@ describe('OnOffRampManager accounting-token price notification', () => {
     })
   })
 
+  describe('an unregistered token of a pool not on v3.3 on the ramp chain, where only v3.3 still registers', () => {
+    for (const [label, hubVersion] of [
+      ['whose hub is on v3.2', '3.2'],
+      ['whose migration has not onboarded the ramp chain', '3.3'],
+    ] as const) {
+      for (const mode of ['build', 'sign'] as const) {
+        it(`refuses (${mode}) a pool ${label} before reading the hub manager or registering`, async () => {
+          const s = createSubject({ hubVersion, spokeVersion: 'v3.2', mode, registered: new Map(), isManager: false })
+
+          const error = await rejection(s.manager.setReceiver(usdcAssetId, receiver))
+
+          expect(error).to.be.instanceOf(AssetRegistrationClosedError)
+          expect((error as AssetRegistrationClosedError).reason).to.equal('poolNotOnV3_3')
+          expect((error as AssetRegistrationClosedError).centrifugeId).to.equal(rampCentrifugeId)
+          expect(error.message).to.contain('Migrate the pool, or finish its migration')
+          expect(s.isPoolManager.called).to.equal(false)
+          expect(s.registerAsset.called).to.equal(false)
+          expect(s.sent).to.have.length(0)
+        })
+      }
+    }
+
+    it('still prices a token already registered on a spoke not yet onboarded', async () => {
+      const s = createSubject({ hubVersion: '3.3', spokeVersion: 'v3.2' })
+
+      const error = await emitted(s.manager.setReceiver(usdcAssetId, receiver)).then(
+        () => null,
+        (e: unknown) => e as Error
+      )
+
+      expect(error).to.not.be.instanceOf(AssetRegistrationClosedError)
+      expect(s.registerAsset.called).to.equal(false)
+    })
+  })
+
   describe('v3.3 spoke (lookups through its SpokeRegistry)', () => {
     it('prices a registered token read from the registry', async () => {
       const s = createSubject({ spokeVersion: 'v3.3' })
@@ -438,13 +508,13 @@ describe('OnOffRampManager accounting-token price notification', () => {
     })
 
     it('treats a zero id as unregistered and registers before pricing', async () => {
-      const s = createSubject({ spokeVersion: 'v3.3', mode: 'sign', registered: new Map() })
+      const s = createSubject({ ...v33, mode: 'sign', registered: new Map() })
 
       await emitted(s.manager.setReceiver(usdcAssetId, receiver))
 
       expect(s.registerAsset.calledOnce).to.equal(true)
       expect(multicallOf(s.sent.at(-1)!.data)).to.deep.equal([
-        s.updateContractCall(offrampPayload),
+        s.offrampCall(),
         s.notifyAssetPriceCall(withdrawAccountingAssetId),
       ])
     })
@@ -484,8 +554,8 @@ describe('OnOffRampManager accounting-token price notification', () => {
       expect(s.registerAsset.called).to.equal(false)
     })
 
-    it('registers an unregistered token on the ramp chain first, then prices the id from its receipt', async () => {
-      const s = createSubject({ mode: 'sign', registered: new Map() })
+    it('registers an unregistered token on the pool’s Spoke of the ramp chain first, then prices the id from its receipt', async () => {
+      const s = createSubject({ ...v33, mode: 'sign', registered: new Map() })
 
       const items = await emitted(s.manager.setReceiver(usdcAssetId, receiver))
 
@@ -496,6 +566,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
         hubCentrifugeId,
         accountingToken,
         s.withdrawTokenId,
+        s.poolId,
       ])
       expect((s.registerAsset.firstCall.args[0] as { centrifugeId: number }).centrifugeId).to.equal(rampCentrifugeId)
       expect(items.map((item: any) => item.title)).to.deep.equal([
@@ -508,17 +579,17 @@ describe('OnOffRampManager accounting-token price notification', () => {
       expect(s.sent).to.have.length(1)
       expect(s.sent[0]!.centrifugeId).to.equal(hubCentrifugeId)
       expect(multicallOf(s.sent[0]!.data)).to.deep.equal([
-        s.updateContractCall(offrampPayload),
+        s.offrampCall(),
         s.notifyAssetPriceCall(withdrawAccountingAssetId),
       ])
     })
 
     it('signs the spoke registration before the hub update is judged, and sends none once it is refused', async () => {
-      const s = createSubject({ mode: 'sign', registered: new Map() })
+      const s = createSubject({ ...v33, mode: 'sign', registered: new Map() })
       s.classify.resolves([
         {
-          data: s.updateContractCall(offrampPayload),
-          functionName: 'updateContract',
+          data: s.offrampCall(),
+          functionName: 'managerCall',
           args: null,
           status: 'needs-authorization',
           reason: null,
@@ -543,7 +614,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
         { centrifugeId: hubCentrifugeId, switchChain: true },
       ])
 
-      const registering = createSubject({ mode: 'sign', registered: new Map() })
+      const registering = createSubject({ ...v33, mode: 'sign', registered: new Map() })
       await emitted(registering.manager.setReceiver(usdcAssetId, receiver))
       expect(registering.transacts).to.deep.equal([
         { centrifugeId: hubCentrifugeId, switchChain: false },
@@ -557,7 +628,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
     })
 
     it('falls back to the spoke when the receipt carries no matching RegisterAsset event', async () => {
-      const s = createSubject({ mode: 'sign', registered: new Map(), emitRegisterEvent: false })
+      const s = createSubject({ ...v33, mode: 'sign', registered: new Map(), emitRegisterEvent: false })
 
       await emitted(s.manager.setReceiver(usdcAssetId, receiver))
 
@@ -566,6 +637,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
 
     it('refuses the hub transaction when neither the receipt nor the spoke reports the registration', async () => {
       const s = createSubject({
+        ...v33,
         mode: 'sign',
         registered: new Map(),
         emitRegisterEvent: false,
@@ -579,7 +651,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
     })
 
     it('does not consult the hub registry for a token it registers itself', async () => {
-      const s = createSubject({ mode: 'sign', registered: new Map(), hubRegistered: false })
+      const s = createSubject({ ...v33, mode: 'sign', registered: new Map(), hubRegistered: false })
 
       await emitted(s.manager.setReceiver(usdcAssetId, receiver))
 
@@ -589,7 +661,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
     })
 
     it('refuses before registering when the signer is not a hub manager', async () => {
-      const s = createSubject({ mode: 'sign', registered: new Map(), isManager: false })
+      const s = createSubject({ ...v33, mode: 'sign', registered: new Map(), isManager: false })
 
       const error = await rejection(s.manager.setAsset(usdcAssetId))
 
@@ -601,6 +673,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
     it('keeps the registered id per subscription when the same transaction runs twice at once', async () => {
       const otherId = AssetId.from(rampCentrifugeId, 8)
       const s = createSubject({
+        ...v33,
         mode: 'sign',
         registered: new Map(),
         registeredIds: [withdrawAccountingAssetId, otherId],
@@ -620,7 +693,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
 
   describe('a pool whose hub is on the ramp chain', () => {
     it('registers and prices on that one chain', async () => {
-      const s = createSubject({ hubChain: rampCentrifugeId, mode: 'sign', registered: new Map() })
+      const s = createSubject({ ...v33, hubChain: rampCentrifugeId, mode: 'sign', registered: new Map() })
 
       await emitted(s.manager.setReceiver(usdcAssetId, receiver))
 
@@ -628,7 +701,7 @@ describe('OnOffRampManager accounting-token price notification', () => {
       expect(s.sent).to.have.length(1)
       expect(s.sent[0]!.centrifugeId).to.equal(rampCentrifugeId)
       expect(multicallOf(s.sent[0]!.data)).to.deep.equal([
-        s.updateContractCall(offrampPayload),
+        s.offrampCall(),
         s.notifyAssetPriceCall(withdrawAccountingAssetId),
       ])
     })
@@ -748,7 +821,7 @@ describe('OnOffRampManager through the real Centrifuge buildOnly and batch paths
   })
 
   for (const batch of [false, true]) {
-    it(`rejects an unregistered accounting token in ${batch ? 'a batch' : 'buildOnly'}`, async () => {
+    it(`rejects an unregistered accounting token of the v3.2 pool in ${batch ? 'a batch' : 'buildOnly'}, since v3.2 closed asset registration`, async () => {
       const { centrifuge, manager } = subject(false)
       centrifuge.setSigner(privateKeyToAccount(`0x${'ab'.repeat(32)}`))
       const tx = manager.setReceiver(xLayerUsdcAssetId, receiver)
@@ -762,8 +835,8 @@ describe('OnOffRampManager through the real Centrifuge buildOnly and batch paths
           (error: Error) => error
         )
 
-      expect(error).to.be.instanceOf(Error)
-      expect(error!.message).to.contain('Register it with registerAsset before building or batching')
+      expect(error).to.be.instanceOf(AssetRegistrationClosedError)
+      expect((error as AssetRegistrationClosedError).reason).to.equal('poolNotOnV3_3')
     })
   }
 

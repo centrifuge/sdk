@@ -92,7 +92,13 @@ import {
   circuitBreakerLimit,
   type BridgeLimit,
 } from '../utils/bridgeLimit.js'
-import { BridgeLimitError, BridgeNotEnabledError, InvalidBridgeChainError, type BridgeLimitReason } from '../errors.js'
+import {
+  BridgeLimitError,
+  BridgeNotEnabledError,
+  InvalidBridgeChainError,
+  UnreadableNetworksError,
+  type BridgeLimitReason,
+} from '../errors.js'
 import { BalanceSheet } from './BalanceSheet.js'
 import { Entity } from './Entity.js'
 import type { Pool } from './Pool.js'
@@ -188,6 +194,18 @@ export interface SharePriceWriteOptions {
    * hub-only update that sends no message.
    */
   skipNetworks?: CentrifugeId[]
+  /**
+   * Whether every network the share class may be deployed on has to answer before the update is
+   * built. Defaults to `true`: a network whose RPC read fails or times out makes the call throw
+   * {@link UnreadableNetworksError} naming it, so a price never reaches fewer networks than the
+   * operator expects without an error. With `false`, such a network is left out and the update
+   * goes to the networks that did answer; a network in `skipNetworks` is never read either way.
+   *
+   * Takes effect on the local path only, like `skipNetworks`: the backend route builds the batch from
+   * the `notifyNetworks` it is sent and refuses one that omits a deployed network (422
+   * `INCOMPLETE_PRICE_NOTIFY`).
+   */
+  requireAllNetworks?: boolean
 }
 
 /**
@@ -1447,6 +1465,9 @@ export class ShareClass extends Entity {
    * returned. See {@link SharePriceWriteOptions.refundAddress}.
    * @param options.skipNetworks - Deployed networks NOT to notify. See
    * {@link SharePriceWriteOptions.skipNetworks}.
+   * @param options.requireAllNetworks - Throw {@link UnreadableNetworksError} when a network cannot be
+   * read (default `true`), or send to the networks that answered. See
+   * {@link SharePriceWriteOptions.requireAllNetworks}.
    *
    * ## Routing
    *
@@ -1502,7 +1523,7 @@ export class ShareClass extends Entity {
       'updateSharePrice',
       this.pool.id.toString(),
       async () => {
-        const notifyNetworks = await this._notifySharePriceNetworks(options.skipNetworks)
+        const notifyNetworks = await this._notifySharePriceNetworks(options.skipNetworks, options.requireAllNetworks)
         return {
           poolId: this.pool.id.toString(),
           scId: this.id.raw,
@@ -1532,7 +1553,7 @@ export class ShareClass extends Entity {
     return this._transact(async function* (ctx) {
       const [hubCtx, notifyNetworks] = await Promise.all([
         self._root.protocolContext(self.pool.id),
-        self._notifySharePriceNetworks(options.skipNetworks),
+        self._notifySharePriceNetworks(options.skipNetworks, options.requireAllNetworks),
       ])
       const refundAddress = options.refundAddress ?? ctx.signingAddress
       const notifications = sharePriceNotifications(hubCtx, self.pool.id, self.id.raw, notifyNetworks, refundAddress)
@@ -1558,7 +1579,9 @@ export class ShareClass extends Entity {
   /**
    * The networks a share-price update propagates to: every ACTIVE network of
    * the pool that has a share token for this share class, minus any the
-   * cross-chain kill-switch disables and minus `skip`.
+   * cross-chain kill-switch disables and minus `skip`. A network outside `skip`
+   * that cannot be read throws {@link UnreadableNetworksError}, or is left out
+   * when `requireAll` is false.
    *
    * Factored out of the local build so both routes resolve the set from the
    * same reads — the same reason `#deployState()` is factored out — and
@@ -1573,16 +1596,32 @@ export class ShareClass extends Entity {
    * assembly is ordered.
    * @internal
    */
-  async _notifySharePriceNetworks(skip: CentrifugeId[] = []): Promise<CentrifugeId[]> {
-    const activeNetworks = await this.pool.activeNetworks()
+  async _notifySharePriceNetworks(skip: CentrifugeId[] = [], requireAll = true): Promise<CentrifugeId[]> {
+    // A network whose state cannot be read is not "inactive": leaving it out silently would send a
+    // partial update that looks complete.
+    const readings = await this.pool._networkReadings()
+    const unreadable: CentrifugeId[] = []
     const deployed = await Promise.all(
-      activeNetworks.map(async (network) => {
-        if (isCrosschainMessagingDisabled(network.centrifugeId) || skip.includes(network.centrifugeId)) return false
-        const details = await network.details()
-        return details.activeShareClasses.some((shareClass) => shareClass.id.equals(this.id))
+      readings.map(async ({ network, state }) => {
+        const { centrifugeId } = network
+        if (state === 'inactive' || isCrosschainMessagingDisabled(centrifugeId) || skip.includes(centrifugeId)) {
+          return false
+        }
+        if (state === 'unreadable') {
+          unreadable.push(centrifugeId)
+          return false
+        }
+        try {
+          const details = await network.details()
+          return details.activeShareClasses.some((shareClass) => shareClass.id.equals(this.id))
+        } catch {
+          unreadable.push(centrifugeId)
+          return false
+        }
       })
     )
-    return activeNetworks.filter((_, index) => deployed[index]).map((network) => network.centrifugeId)
+    if (requireAll && unreadable.length > 0) throw new UnreadableNetworksError(unreadable.sort((a, b) => a - b))
+    return readings.filter((_, index) => deployed[index]).map(({ network }) => network.centrifugeId)
   }
 
   setMaxAssetPriceAge(assetId: AssetId, maxPriceAge: number) {

@@ -7,14 +7,21 @@ import { Centrifuge } from '../Centrifuge.js'
 import {
   BaseError,
   ContractFunctionRevertedError,
+  encodeAbiParameters,
   encodeErrorResult,
+  encodeEventTopics,
   encodeFunctionData,
   zeroAddress,
   type Abi,
 } from 'viem'
 import type { HexString } from '../types/index.js'
 import { AssetId, PoolId, ShareClassId, type CentrifugeId } from '../utils/types.js'
-import { MigrationInputsDerivation, MigrationInputsReadError, type MigrationInputsReader } from './MigrationInputs.js'
+import {
+  MigrationInputsDerivation,
+  MigrationInputsReadError,
+  topicOf,
+  type MigrationInputsReader,
+} from './MigrationInputs.js'
 import { spokeCandidates } from './migrationInputsRead.js'
 import { deriveMigrationClaimables, deriveMigrationPreCheck } from './migrationPreCheckRead.js'
 import { Pool } from './Pool.js'
@@ -383,6 +390,7 @@ function reader(w: World, cid: CentrifugeId): MigrationInputsReader & { calls: s
       return []
     },
     async hasCode(address) {
+      if (same(address, v32.gateway)) return true
       return (w.codes[address.toLowerCase()] ?? '0x') !== '0x'
     },
     async code(address) {
@@ -396,7 +404,7 @@ function site(w: World, cid: CentrifugeId, withMigration = true): PreCheckSite {
   return {
     centrifugeId: cid,
     reader: r,
-    inputs: new MigrationInputsDerivation(r, v32, v33Refs, ABIS_V3_2 as any, cid, {}),
+    inputs: new MigrationInputsDerivation(r, v32, v33Refs, ABIS_V3_2 as any, cid, {}, 0n),
     v32: {
       ...v32,
       hub: addr(0x32_00),
@@ -1047,20 +1055,37 @@ describe('MigrationPreCheck', () => {
     const GATEWAY_DEPLOYED = 50n
     const INPUT_MANAGER = addr(0x6a)
     const SWEPT_MANAGER = addr(0x6b)
-    const topic = (who: HexString) => `0x${who.slice(2).padStart(64, '0')}` as HexString
+    const updateManager = (who: HexString) => ({
+      topics: encodeEventTopics({ abi: ABIS_V3_2.Gateway, eventName: 'UpdateManager' }) as HexString[],
+      data: encodeAbiParameters(
+        [{ type: 'uint64' }, { type: 'address' }, { type: 'bool' }],
+        [POOL.raw, who, true]
+      ) as HexString,
+    })
+    const relyLog = {
+      topics: [topicOf('Rely(address)'), `0x${'0'.repeat(64)}`] as HexString[],
+      data: '0x' as HexString,
+    }
     const sweep = (
       w: World,
-      gatewayLogsFromBlock: bigint,
-      hasCode = async (address: HexString, at: bigint) => same(address, v32.gateway) && at >= GATEWAY_DEPLOYED
+      options: { gatewayLogsFromBlock?: bigint } = {},
+      deployedAt: bigint | null = GATEWAY_DEPLOYED,
+      gatewayLogs = [updateManager(INPUT_MANAGER), updateManager(SWEPT_MANAGER)]
     ) => {
       const spoke = site(w, SPOKE)
-      spoke.reader.hasCode = hasCode
-      spoke.reader.logs = async ({ address }) =>
-        same(address, v32.gateway)
-          ? [INPUT_MANAGER, SWEPT_MANAGER].map((who) => ({
-              topics: ['0x01', `0x${POOL.raw.toString(16).padStart(64, '0')}`, topic(who)] as HexString[],
-            }))
-          : []
+      spoke.inputs = new MigrationInputsDerivation(
+        spoke.reader,
+        v32,
+        v33Refs,
+        ABIS_V3_2 as any,
+        SPOKE,
+        options,
+        deployedAt
+      )
+      spoke.reader.hasCode = async (address: HexString, at: bigint) =>
+        same(address, v32.gateway) && at >= GATEWAY_DEPLOYED
+      spoke.reader.logs = async ({ address, topics }) =>
+        !same(address, v32.gateway) ? [] : topics[0] === topicOf('Rely(address)') ? [relyLog] : gatewayLogs
       return new MigrationPreCheck(
         POOL,
         new Map<CentrifugeId, PreCheckSite>([
@@ -1076,52 +1101,54 @@ describe('MigrationPreCheck', () => {
             rampClasses: [],
           }),
         }),
-        { poolProbe: { cidMax: 1, counterMax: 10, classMax: 2 }, gatewayLogsFromBlock }
+        { poolProbe: { cidMax: 1, counterMax: 10, classMax: 2 }, ...options }
       ).run()
     }
     const managerRows = (report: PreCheckReport) => inSection(report.rows, 'spoke.managers')
+    const sweepStop = (report: PreCheckReport) =>
+      managerRows(report).filter((row) => row.code === 'spoke.managers.gatewaySweepFailed')
 
-    it('names a from-block after the Gateway deployment as a gap, since a manager set before it never shows', async () => {
-      const report = await sweep(world(), GATEWAY_DEPLOYED + 1n)
-      const gap = managerRows(report).filter((row) => row.code === 'spoke.managers.gatewaySweepAfterDeploy')
-      expect(gap.map((row) => [row.severity, row.step, row.centrifugeId, row.source])).to.deep.equal([
-        ['gap', 'offboard', SPOKE, 'logs'],
-      ])
-      expect(gap[0]!.message).to.contain(`gatewayLogsFromBlock ${GATEWAY_DEPLOYED + 1n} is after the v3.2 Gateway`)
-    })
-
-    it('has no range gap for a from-block at or before the Gateway deployment', async () => {
-      for (const from of [GATEWAY_DEPLOYED, 0n]) {
-        const report = await sweep(world(), from)
-        expect(managerRows(report).map((row) => row.code)).to.not.include('spoke.managers.gatewaySweepAfterDeploy')
-      }
-    })
-
-    it('names a deployment block it cannot read (no archive RPC) as a gap and still sweeps, instead of stopping the chain', async () => {
-      const report = await sweep(world({ gatewayManagers: [SWEPT_MANAGER] }), GATEWAY_DEPLOYED + 1n, async () => {
-        throw new Error('missing trie node')
-      })
-      const rows = managerRows(report)
-      expect(report.rows.map((row) => row.code)).to.not.include('spoke.report.stopped')
-      const gap = rows.filter((row) => row.code === 'spoke.managers.gatewaySweepDeployUnchecked')
-      expect(gap.map((row) => [row.severity, row.step, row.centrifugeId, row.source])).to.deep.equal([
-        ['gap', 'offboard', SPOKE, 'logs'],
-      ])
-      expect(gap[0]!.message).to.contain('deployment block could not be checked').and.contain('archive')
-      expect(rows.map((row) => row.code)).to.not.include('spoke.managers.gatewaySweepAfterDeploy')
-      expect(rows.map((row) => row.code)).to.include('spoke.managers.liveGatewayManagerNotInOffboard')
-    })
-
-    it('tells a live manager only the sweep found to revoke it on v3.2, and keeps the offboard message for an input one', async () => {
-      const report = await sweep(world({ gatewayManagers: [INPUT_MANAGER, SWEPT_MANAGER] }), GATEWAY_DEPLOYED)
+    it('sweeps without gatewayLogsFromBlock and names a live manager only the logs find, which the offboard removes', async () => {
+      const report = await sweep(world({ gatewayManagers: [INPUT_MANAGER, SWEPT_MANAGER] }))
       const live = managerRows(report).filter((row) => row.severity === 'warn')
       expect(live.map((row) => [row.code, row.source, row.subject])).to.deep.equal([
         ['spoke.managers.liveGatewayManager', 'idxchain', `gateway manager ${INPUT_MANAGER}`],
-        ['spoke.managers.liveGatewayManagerNotInOffboard', 'logs', `gateway manager (log sweep) ${SWEPT_MANAGER}`],
+        ['spoke.managers.liveGatewayManager', 'logs', `gateway manager ${SWEPT_MANAGER}`],
       ])
-      expect(live[0]!.message).to.contain('The offboard removes the role')
-      expect(live[1]!.message).to.contain('not in the offboard input').and.contain('revoke it on v3.2 first')
-      expect(live[1]!.message).to.not.contain('The offboard removes the role')
+      expect(live[1]!.message).to.contain('The offboard removes the role')
+      expect(sweepStop(report)).to.deep.equal([])
+      const note = report.notes.find((row) => row.code === 'spoke.managers.gatewaySweep')
+      expect(note!.text).to.contain(`from block ${GATEWAY_DEPLOYED}: 2 logs for the pool, 2 live gateway managers`)
+    })
+
+    it('stops the offboard when the address book records no Gateway deployment block, and still reports the rest of the chain', async () => {
+      const report = await sweep(world({ gatewayManagers: [SWEPT_MANAGER] }), {}, null)
+      expect(report.rows.map((row) => row.code)).to.not.include('spoke.report.stopped')
+      const stop = sweepStop(report)
+      expect(stop.map((row) => [row.severity, row.step, row.centrifugeId, row.source, row.blocking])).to.deep.equal([
+        ['stop', 'offboard', SPOKE, 'logs', true],
+      ])
+      expect(stop[0]!.message).to.contain('records no deployment block for the v3.2 Gateway')
+    })
+
+    it('stops the offboard on a gatewayLogsFromBlock after the Gateway deployment', async () => {
+      const report = await sweep(world(), { gatewayLogsFromBlock: GATEWAY_DEPLOYED + 1n })
+      expect(sweepStop(report)[0]!.message).to.contain(
+        `gatewayLogsFromBlock ${GATEWAY_DEPLOYED + 1n} is after the v3.2 Gateway`
+      )
+    })
+
+    it('does not count an empty sweep as measured on Rely activity when the deployment boundary is not verified', async () => {
+      const report = await sweep(world(), { gatewayLogsFromBlock: GATEWAY_DEPLOYED }, null, [])
+      expect(sweepStop(report).map((row) => row.severity)).to.deep.equal(['stop'])
+      expect(report.notes.map((note) => note.code)).to.not.include('spoke.managers.gatewaySweep')
+    })
+
+    it('takes an empty sweep from the verified deployment block as a measurement', async () => {
+      const report = await sweep(world(), {}, undefined, [])
+      expect(sweepStop(report)).to.deep.equal([])
+      const note = report.notes.find((row) => row.code === 'spoke.managers.gatewaySweep')
+      expect(note!.text).to.contain(`from block ${GATEWAY_DEPLOYED}: 0 logs for the pool, 0 live gateway managers`)
     })
   })
 })

@@ -112,6 +112,9 @@ export const HUB_ACTIONS: HubAction[] = [
       )
       sinon.stub(pool, 'metadata').returns(thenable(undefined) as any)
       sinon.stub(pool, 'activeNetworks').returns(thenable([network]) as any)
+      sinon
+        .stub(pool, '_networkReadings')
+        .returns(thenable([network].map((network) => ({ network, state: 'active' }))) as any)
       return {
         pool,
         write: () =>

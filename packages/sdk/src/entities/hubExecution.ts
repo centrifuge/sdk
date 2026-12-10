@@ -102,12 +102,16 @@ export async function planGroup(
   pool: Pool,
   hubCtx: SdkProtocolContext,
   signer: HexString,
-  group: readonly ScheduledCall[]
+  group: readonly ScheduledCall[],
+  requireAllNetworks = true
 ): Promise<ExecutionPlan> {
   const adapters = group.filter(isSetAdapters)
   const installs = group.filter(isSetPolicy)
   const scheduled = group.filter((call) => !isSetAdapters(call) && !isSetPolicy(call))
-  const calls = [...(await withInstantCalls(root, pool, hubCtx, signer, scheduled)), ...installs.map(planned)]
+  const calls = [
+    ...(await withInstantCalls(root, pool, hubCtx, signer, scheduled, requireAllNetworks)),
+    ...installs.map(planned),
+  ]
   return {
     setAdapters: adapters.map(planned),
     calls,
@@ -148,7 +152,8 @@ async function withInstantCalls(
   pool: Pool,
   hubCtx: SdkProtocolContext,
   signer: HexString,
-  scheduled: readonly ScheduledCall[]
+  scheduled: readonly ScheduledCall[],
+  requireAllNetworks: boolean
 ): Promise<PlannedCall[]> {
   const calls: PlannedCall[] = []
   // A network the caller notifies itself is not notified again.
@@ -156,7 +161,7 @@ async function withInstantCalls(
   // Likewise a price the caller notifies itself: a second copy shares the first one's authorization and reverts.
   const held = new Set(scheduled.flatMap(heldNotifications))
   const unnotified = await networksNeedingNotifyPool(pool, scheduled, decided)
-  const priceNetworks = await sharePriceNetworks(root, pool, scheduled)
+  const priceNetworks = await sharePriceNetworks(root, pool, scheduled, requireAllNetworks)
   for (const call of scheduled) {
     calls.push(...poolNotifications(pool, hubCtx, signer, destinationsOf(call), unnotified))
     if (deploysVault(call) && !held.has(notificationKey('notifyAssetPrice', shareClassOf(call), assetOf(call))))
@@ -215,9 +220,12 @@ function assetPriceNotification(
 async function sharePriceNetworks(
   root: Centrifuge,
   pool: Pool,
-  scheduled: readonly ScheduledCall[]
+  scheduled: readonly ScheduledCall[],
+  requireAllNetworks: boolean
 ): Promise<Map<HexString, CentrifugeId[]>> {
   const scIds = [...anchorsOf(scheduled).pricedClasses]
-  const networks = await Promise.all(scIds.map((scId) => new ShareClass(root, pool, scId)._notifySharePriceNetworks()))
+  const networks = await Promise.all(
+    scIds.map((scId) => new ShareClass(root, pool, scId)._notifySharePriceNetworks([], requireAllNetworks))
+  )
   return new Map(scIds.map((scId, index) => [scId, networks[index]!]))
 }

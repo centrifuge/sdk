@@ -246,9 +246,35 @@ const AUDIT_ACTIONS: readonly OperationEntry[] = AUDIT_ACTION_IDS.map((id) =>
   audit(id, AUDIT_ACTION_NAMES[id]),
 );
 
-/** Every operation, once: the backend's pool actions, the Hub functions and the audit actions. */
+// What the activity feed shows besides a confirmed transaction, whose id is its pool action.
+export const FEED_ACTION_NAMES = {
+  role_assigned: "Role assigned",
+  role_changed: "Role changed",
+  role_revoked: "Role revoked",
+  nav_updated: "NAV update",
+  orders_approved: "Order approval",
+  orders_issued: "Share issue",
+  orders_revoked: "Share revocation",
+} as const;
+
+/** A feed action id, as `GET /api/activity` returns it in `action`. */
+export type FeedActionId = keyof typeof FEED_ACTION_NAMES;
+
+/** Every feed action id, in catalogue order. */
+export const FEED_ACTION_IDS = Object.keys(
+  FEED_ACTION_NAMES,
+) as readonly FeedActionId[];
+
+const FEED_ACTIONS: readonly OperationEntry[] = FEED_ACTION_IDS.map((id) => ({
+  id,
+  name: FEED_ACTION_NAMES[id],
+  calls: [],
+}));
+
+/** Every operation, once: the backend's pool actions, the Hub functions, the audit actions and the feed actions. */
 export const OPERATION_CATALOGUE: readonly OperationEntry[] = [
   ...POOL_ACTIONS,
   ...HUB_FUNCTIONS,
   ...AUDIT_ACTIONS,
+  ...FEED_ACTIONS,
 ];

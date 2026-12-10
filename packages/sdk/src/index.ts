@@ -128,6 +128,7 @@ export type { BackendPrepareOptions, BackendTransactionOptions, BackendTxTranspo
 export {
   AdapterFailoverStewardMissingError,
   AdapterVersionMismatchError,
+  AssetRegistrationClosedError,
   AuthorizationFoldError,
   BridgeLimitError,
   BridgeNotEnabledError,
@@ -146,11 +147,13 @@ export {
   TxConfirmationTargetError,
   TxPreparationError,
   UnknownPoolError,
+  UnreadableNetworksError,
   WalletRequiredError,
 } from './errors.js'
 export type {
   AdapterMismatch,
   AdapterMismatchReason,
+  AssetRegistrationRefusal,
   BridgeLimitReason,
   MigrationGateRefusal,
   PolicyRootUnknownLeaf,

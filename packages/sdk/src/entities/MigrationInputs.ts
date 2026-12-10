@@ -19,6 +19,7 @@ import {
 import {
   BaseError,
   ContractFunctionRevertedError,
+  decodeEventLog,
   encodeAbiParameters,
   isAddressEqual,
   keccak256,
@@ -32,6 +33,7 @@ import type { SdkProtocolContext } from '../Centrifuge.js'
 import { CentrifugeError } from '../errors.js'
 import type { HexString } from '../types/index.js'
 import { requireContract } from '../utils/protocolVersion.js'
+import { sleep } from '../utils/transaction.js'
 import { AssetId, PoolId, ShareClassId, type CentrifugeId } from '../utils/types.js'
 
 export type MigrationInputSource = 'chain' | 'idx' | 'idxchain' | 'logs' | 'skipped' | 'record'
@@ -124,6 +126,11 @@ export type MigrationHubInputs = {
 export type MigrationInputsOptions = {
   /** First block of the `UpdateHookManager` sweep; omitted, no hook-manager grants are derived. */
   hookLogsFromBlock?: bigint
+  /**
+   * First block of the v3.2 Gateway `UpdateManager` sweep, at or before the Gateway's deployment; omitted, the
+   * sweep starts at the deployment block the address book records.
+   */
+  gatewayLogsFromBlock?: bigint
   /** The ramp seeds' own gas budget, measured by the walk rather than derived here. */
   rampExtraGasLimit?: bigint
   /** The v3.2 hooks the deployed migration maps to v3.3 hooks, in the same order. */
@@ -140,6 +147,7 @@ export type MigrationInputsOptions = {
 export function migrationInputsKey(options: MigrationInputsOptions): string {
   return [
     options.hookLogsFromBlock?.toString() ?? '',
+    options.gatewayLogsFromBlock?.toString() ?? '',
     options.rampExtraGasLimit?.toString() ?? '',
     options.hookMap?.v32.join(',') ?? '',
     options.hookMap?.v33.join(',') ?? '',
@@ -190,7 +198,12 @@ export type Result = { status: 'success'; result: unknown } | { status: 'failure
 export type MigrationInputsReader = {
   readonly block: bigint
   read(calls: readonly Call[]): Promise<Result[]>
-  logs(input: { address: HexString; topics: HexString[]; fromBlock: bigint }): Promise<{ topics: HexString[] }[]>
+  logs(input: {
+    address: HexString
+    topics: HexString[]
+    fromBlock: bigint
+    toBlock?: bigint
+  }): Promise<{ topics: HexString[]; data: HexString }[]>
   hasCode(address: HexString, block: bigint): Promise<boolean>
   /** The bytecode at `address` at the reader's block; `0x` for none. Optional: only the pre-check classifies hooks by code. */
   code?(address: HexString): Promise<HexString>
@@ -213,12 +226,12 @@ export function clientReader(client: PublicClient, block: bigint): MigrationInpu
           : { status: 'failure', error: result.error }
       )
     },
-    async logs({ address, topics, fromBlock }) {
+    async logs({ address, topics, fromBlock, toBlock = block }) {
       const logs = await client.request({
         method: 'eth_getLogs',
-        params: [{ address, topics, fromBlock: `0x${fromBlock.toString(16)}`, toBlock: `0x${block.toString(16)}` }],
+        params: [{ address, topics, fromBlock: `0x${fromBlock.toString(16)}`, toBlock: `0x${toBlock.toString(16)}` }],
       } as any)
-      return (logs as { topics: HexString[] }[]).map((log) => ({ topics: log.topics }))
+      return (logs as { topics: HexString[]; data: HexString }[]).map((log) => ({ topics: log.topics, data: log.data }))
     },
     async hasCode(address, at) {
       const code = await client.getCode({ address, blockNumber: at })
@@ -359,6 +372,8 @@ export function v33RefsOf(ctx: SdkProtocolContext): V33Refs {
  * @internal
  */
 export class MigrationInputsDerivation {
+  #gatewaySweeps = new Map<bigint, Promise<{ fromBlock: bigint; logs: number; managers: HexString[] }>>()
+
   constructor(
     readonly reader: MigrationInputsReader,
     readonly v32: V32Refs,
@@ -366,7 +381,8 @@ export class MigrationInputsDerivation {
     readonly abis: SdkProtocolContext['contractAbis'],
     /** The chain this instance reads, never the hub's: a spoke's asset ids are keyed by its own chain. */
     readonly localCentrifugeId: CentrifugeId,
-    readonly options: MigrationInputsOptions = {}
+    readonly options: MigrationInputsOptions = {},
+    readonly gatewayDeployedAt: bigint | null = null
   ) {}
 
   // Hub side
@@ -508,6 +524,147 @@ export class MigrationInputsDerivation {
     )
     const live = candidates.filter((_, i) => answered<boolean>(results[i]!, 'liveManagers: v3.2 manager'))
     return unique(live)
+  }
+
+  gatewayManagerSweep(poolId: PoolId): Promise<{ fromBlock: bigint; logs: number; managers: HexString[] }> {
+    let sweep = this.#gatewaySweeps.get(poolId.raw)
+    if (!sweep) {
+      sweep = this.sweepGatewayManagers(poolId)
+      this.#gatewaySweeps.set(poolId.raw, sweep)
+    }
+    return sweep
+  }
+
+  async liveGatewayManagers(poolId: PoolId, candidates: readonly HexString[]): Promise<HexString[]> {
+    const [indexed, sweep] = await Promise.all([
+      this.liveManagers(poolId, this.v32.gateway, candidates),
+      this.gatewayManagerSweep(poolId),
+    ])
+    return unique([...indexed, ...sweep.managers])
+  }
+
+  private async sweepGatewayManagers(poolId: PoolId) {
+    const fromBlock = await this.gatewaySweepFrom()
+    const logs = await this.gatewayUpdateManagerLogs(fromBlock)
+    const named = logs.flatMap((log) => {
+      let args: { poolId: bigint; who: HexString }
+      try {
+        args = decodeEventLog({
+          abi: this.abis.Gateway,
+          eventName: 'UpdateManager',
+          topics: log.topics as [HexString, ...HexString[]],
+          data: log.data,
+          strict: true,
+        }).args as { poolId: bigint; who: HexString }
+      } catch (error) {
+        throw new MigrationInputsReadError(
+          'gatewayManagerSweep',
+          `an UpdateManager log of the v3.2 Gateway ${this.v32.gateway} did not decode (${error instanceof Error ? error.message : String(error)})`
+        )
+      }
+      return BigInt(args.poolId) === poolId.raw ? [args.who.toLowerCase() as HexString] : []
+    })
+    const seen = unique(named)
+    const managers = seen.length === 0 ? [] : await this.liveManagers(poolId, this.v32.gateway, seen)
+    return { fromBlock, logs: named.length, managers }
+  }
+
+  private async gatewaySweepFrom(): Promise<bigint> {
+    const gateway = this.v32.gateway
+    const deployedAt = this.gatewayDeployedAt
+    if (deployedAt === null) {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `the address book records no deployment block for the v3.2 Gateway ${gateway} on centrifugeId ${this.localCentrifugeId}, so the sweep has no verified start`
+      )
+    }
+    const hasCode = await this.reader.hasCode(gateway, this.reader.block).catch((error: unknown) => {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `reading the v3.2 Gateway ${gateway} code at block ${this.reader.block} failed (${error instanceof Error ? error.message : String(error)})`
+      )
+    })
+    if (!hasCode || deployedAt > this.reader.block) {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `the v3.2 Gateway ${gateway} has no code at block ${this.reader.block}, or the address book records its deployment at block ${deployedAt} after it`
+      )
+    }
+    const [codeBefore, codeAt] = await Promise.all([
+      deployedAt === 0n ? Promise.resolve(false) : this.reader.hasCode(gateway, deployedAt - 1n),
+      this.reader.hasCode(gateway, deployedAt),
+    ]).catch((error: unknown) => {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `reading the v3.2 Gateway ${gateway} code around its recorded deployment block ${deployedAt} failed (${error instanceof Error ? error.message : String(error)}); the sweep's start is verified on chain and needs an archive RPC`
+      )
+    })
+    if (codeBefore || !codeAt) {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `the address book records the v3.2 Gateway ${gateway} deployment at block ${deployedAt}, but the chain ${codeBefore ? `already has its code at block ${deployedAt - 1n}` : `has no code at block ${deployedAt}`}, so the sweep has no verified start`
+      )
+    }
+    const given = this.options.gatewayLogsFromBlock
+    if (given === undefined) return deployedAt
+    if (given > deployedAt) {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `gatewayLogsFromBlock ${given} is after the v3.2 Gateway ${gateway} was deployed at block ${deployedAt}, so the sweep would miss a manager set before it`
+      )
+    }
+    return given
+  }
+
+  private async gatewayUpdateManagerLogs(fromBlock: bigint): Promise<{ topics: HexString[]; data: HexString }[]> {
+    const head = this.reader.block
+    const topics = [topicOf('UpdateManager(uint64,address,bool)')]
+    const logs: { topics: HexString[]; data: HexString }[] = []
+    let start = fromBlock
+    let span = head - fromBlock + 1n
+    let accepted = 0n
+    let refused: bigint | null = null
+    while (start <= head) {
+      const end = start + span - 1n < head ? start + span - 1n : head
+      const size = end - start + 1n
+      let failures = 0
+      let answer: { topics: HexString[]; data: HexString }[] | undefined
+      let error: unknown
+      while (answer === undefined) {
+        try {
+          answer = await this.reader.logs({ address: this.v32.gateway, topics, fromBlock: start, toBlock: end })
+        } catch (caught) {
+          error = caught
+          if (isLogRangeRefusal(caught)) break
+          failures += 1
+          if (failures >= LOG_READ_TRIES) {
+            throw new MigrationInputsReadError(
+              'gatewayManagerSweep',
+              `the RPC failed the v3.2 Gateway UpdateManager logs of blocks ${start} to ${end} ${failures} times in a row (${errorText(caught)}), so the sweep is not complete`
+            )
+          }
+          await sleep(LOG_RETRY_DELAY_MS * failures)
+        }
+      }
+      if (answer !== undefined) {
+        logs.push(...answer)
+        start = end + 1n
+        if (size > accepted) accepted = size
+        if (refused !== null)
+          span = refused - accepted > accepted / 64n + 1n ? accepted + (refused - accepted) / 2n : accepted
+      } else {
+        if (size <= 1n) {
+          throw new MigrationInputsReadError(
+            'gatewayManagerSweep',
+            `the RPC refused the v3.2 Gateway UpdateManager logs of block ${start} as too large a range or result (${errorText(error)}), so the sweep is not complete`
+          )
+        }
+        refused = refused === null || size < refused ? size : refused
+        if (accepted >= refused) accepted = 0n
+        span = accepted > 0n ? accepted + (refused - accepted) / 2n : size / 2n
+      }
+    }
+    return logs
   }
 
   async hubInventory(
@@ -1107,7 +1264,7 @@ export class MigrationInputsDerivation {
         return live
       }),
       this.liveManagers(poolId, this.v32.balanceSheet, [...candidates.managers, ...candidates.rampInstances]),
-      this.liveManagers(poolId, this.v32.gateway, candidates.managers),
+      this.liveGatewayManagers(poolId, candidates.managers),
     ])
     const [rotationAssets, grantedRamps, syncReserves, assetPrices, hookGrants] = await Promise.all([
       this.rotationAssets(poolId, scIds, assets, tokens),
@@ -1139,7 +1296,7 @@ export class MigrationInputsDerivation {
         vaults: 'idxchain',
         rotationAssets: 'chain',
         balanceSheetManagers: 'idxchain',
-        gatewayManagers: 'idxchain',
+        gatewayManagers: 'logs',
         grantedRamps: 'chain',
         syncReserves: 'chain',
         assetPrices: 'chain',
@@ -1229,6 +1386,30 @@ export class MigrationInputsDerivation {
       totalRampConfigs: String(ramps.configs.length),
     }
   }
+}
+
+const LOG_READ_TRIES = 3
+const LOG_RETRY_DELAY_MS = 500
+const RATE_LIMITED = /rate.?limit|too many requests|\b429\b/i
+const RANGE_OR_RESULT_LIMIT =
+  /block range|range (is )?too|range limit|blocks? (range )?exceed|more than \d|too many (results|logs|blocks)|response size|result window|limited to/i
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function errorChain(error: unknown): { code?: unknown; message: string }[] {
+  const chain: { code?: unknown; message: string }[] = []
+  for (let at: any = error; at != null && chain.length < 8; at = at.cause) {
+    chain.push({ code: at.code, message: [at.message, at.details, at.shortMessage].filter(Boolean).join(' ') })
+  }
+  return chain
+}
+
+function isLogRangeRefusal(error: unknown): boolean {
+  const chain = errorChain(error)
+  if (chain.some(({ code, message }) => code === 429 || RATE_LIMITED.test(message))) return false
+  return chain.some(({ code, message }) => code === -32005 || RANGE_OR_RESULT_LIMIT.test(message))
 }
 
 /** @internal */

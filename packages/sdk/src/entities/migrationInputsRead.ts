@@ -27,6 +27,18 @@ import {
   type MigrationSpokeInventory,
 } from './MigrationInputs.js'
 
+/** @internal */
+export async function gatewayDeployedAt(
+  root: Centrifuge,
+  centrifugeId: CentrifugeId,
+  gateway: HexString
+): Promise<bigint | null> {
+  const { book } = await root._addressBook()
+  const record =
+    book.networks[root.config.environment].chains[String(centrifugeId)]?.addresses[gateway.toLowerCase() as HexString]
+  return typeof record?.blockNumber === 'number' ? BigInt(record.blockNumber) : null
+}
+
 /** The rows of one indexer read, refused by name when the answer is not a list. */
 async function listOf<T>(read: string, rows: Promise<T[]>): Promise<T[]> {
   const value: unknown = await rows
@@ -128,13 +140,15 @@ async function spokeDerivation(
     firstValueFrom(root.getClient(centrifugeId)),
   ])
   const block = atBlock ?? (await client.getBlockNumber())
+  const v32 = v32RefsOf(ctx)
   return new MigrationInputsDerivation(
     clientReader(client, block),
-    v32RefsOf(ctx),
+    v32,
     v33RefsOf(v33),
     ctx.contractAbis,
     centrifugeId,
-    { ...options, migration: options.migration ?? migrationFacadeOf(centrifugeId, root.config.environment)?.address }
+    { ...options, migration: options.migration ?? migrationFacadeOf(centrifugeId, root.config.environment)?.address },
+    await gatewayDeployedAt(root, centrifugeId, v32.gateway)
   )
 }
 

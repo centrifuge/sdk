@@ -26,9 +26,21 @@ export type PendingPoolAdapters = { adapters: readonly HexString[]; sessionPrefi
  */
 export { addEstimateBuffer }
 
+/** A batch whose messages need more gas on the destination than its `GasService.maxBatchGasLimit`. */
+export class BatchGasLimitExceededError extends Error {
+  constructor(
+    readonly batchGasLimit: bigint,
+    readonly maxBatchGasLimit: bigint,
+    readonly toCentrifugeId: number
+  ) {
+    super(`Batch gas ${batchGasLimit} exceeds limit ${maxBatchGasLimit} for chain ${toCentrifugeId}`)
+    this.name = 'BatchGasLimitExceededError'
+  }
+}
+
 function _assertBatchGasWithinLimit(batchGasLimit: bigint, maxBatchGasLimit: bigint, toCentrifugeId: number) {
   if (batchGasLimit > maxBatchGasLimit) {
-    throw new Error(`Batch gas ${batchGasLimit} exceeds limit ${maxBatchGasLimit} for chain ${toCentrifugeId}`)
+    throw new BatchGasLimitExceededError(batchGasLimit, maxBatchGasLimit, toCentrifugeId)
   }
 }
 

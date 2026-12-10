@@ -3,6 +3,7 @@ import { combineLatest, concat, defer, from, map, of, switchMap, type Observable
 import { encodeFunctionData, getContract, isAddressEqual, type TransactionReceipt } from 'viem'
 import { encodeOnOffRampPayload, type OnOffRampPayload } from '@centrifuge/protocol'
 import { Centrifuge, type SdkProtocolContext } from '../Centrifuge.js'
+import { AssetRegistrationClosedError } from '../errors.js'
 import { Client, HexString } from '../types/index.js'
 import {
   MessageType,
@@ -209,7 +210,7 @@ export class OnOffRampManager extends Entity {
             // A build or batch cannot register on another chain before constructing its hub call.
             if (ctx.isBatching) {
               throw new Error(
-                `Accounting token ${accounting.accountingToken} (tokenId ${accounting.tokenId}) is not registered on spoke ${accounting.spoke}. Register it with registerAsset before building or batching the ramp update so notifyAssetPrice can be included.`
+                `Accounting token ${accounting.accountingToken} (tokenId ${accounting.tokenId}) is not registered on spoke ${accounting.spoke}. Register it with registerAsset, passing the pool's PoolId (${self.network.pool.id}) as { poolId }, before building or batching the ramp update so notifyAssetPrice can be included.`
               )
             }
             return self._registerAndUpdateRamp(ctx, accounting, hubUpdate)
@@ -295,7 +296,8 @@ export class OnOffRampManager extends Entity {
           self.network.centrifugeId,
           self.network.pool.centrifugeId,
           accounting.accountingToken,
-          accounting.tokenId
+          accounting.tokenId,
+          self.network.pool.id
         )
         registeredAssetId =
           findRegisteredAssetId(receipt, accounting) ??
@@ -346,6 +348,14 @@ export class OnOffRampManager extends Entity {
     }
     const accountingAssetId = await lookups.assetId(accounting.accountingToken, accounting.tokenId)
     if (accountingAssetId) await this._assertRegisteredOnHub(accounting, accountingAssetId, hubContext)
+    // Only v3.3 still registers, so a pool not on v3.3 here has no way to price the token until it migrates.
+    else if (!isV3_3(context)) {
+      throw new AssetRegistrationClosedError({
+        reason: 'poolNotOnV3_3',
+        centrifugeId: this.network.centrifugeId,
+        poolId: this.network.pool.id,
+      })
+    }
     return { ...accounting, assetId: accountingAssetId, lookups }
   }
 

@@ -62,6 +62,7 @@ import {
   hubPhaseName,
   type SpokePhaseName,
   type AbiSet,
+  type ContextContractAbis,
   type ContractAbis,
   type HubPhaseName,
   type ProtocolContext,
@@ -96,6 +97,7 @@ import {
   type CrosschainMessagesFilter,
 } from './entities/crosschainMessages.js'
 import {
+  AssetRegistrationClosedError,
   IndexerResponseError,
   PoolMigratingError,
   RepayBatchError,
@@ -103,6 +105,7 @@ import {
   WalletRequiredError,
 } from './errors.js'
 import type { RepayBatchRefusal, RetryMessageRefusal } from './errors.js'
+import { revertedAssetRegistrationClosed } from './utils/assetRegistration.js'
 import { LocalBuildStrategy, type PoolAction, type PoolActionName, type TxStrategy } from './tx/TxStrategy.js'
 import type {
   Client,
@@ -122,7 +125,9 @@ import { runtimeVariableName } from './types/workflow.js'
 import {
   emptyMessage,
   MessageType,
+  MessageTypeV3_3,
   MessageTypeWithSubType,
+  messageV3_3,
   type BuildOnlyOptions,
   type BuiltCall,
   type BuiltTransaction,
@@ -216,12 +221,12 @@ const assetDecimalsAbi = (abis: ContractAbis) =>
   )
 
 const WORKFLOW_MARKETPLACE_CID: Record<string, string> = {
-  // centrifuge/workflows release `1fd114b`. Both pins reproduce under canonical UnixFS parameters,
+  // centrifuge/workflows release `e9c4645`. Both pins reproduce under canonical UnixFS parameters,
   // which `assertCidMatchesContent` below requires: with verification on, a non-canonical pin means
   // the app refuses its own catalog, so any bump has to come from a publish run whose `verify:cid`
   // gate passed. An unchanged catalog republishes to the same CID, so a pin only needs moving when
   // the catalog's contents change.
-  mainnet: 'bafybeifgjslwqoenibik3mbuqzxjueqehsssq3n4zskd27sqaqptivlxjq',
+  mainnet: 'bafybeiexhakbvctmpvwaq63uanocu6guntmz4dpf3hlkpcj6oj7umyrl7u',
   testnet: 'bafybeiey5b4hclu6csg73whsihcvxro6tkigtvmyxkqvliiie7wpayssem',
 }
 
@@ -284,8 +289,11 @@ export type SdkProtocolContext = ProtocolContracts & {
   protocolVersion: ProtocolVersion
   /** The resolved version's ABI set, keyed by registry contract name. */
   abis: AbiSet
-  /** The resolved version's typed contract ABIs, keyed by contract name (`Hub`, `VaultRouter`, ...). */
-  contractAbis: ContractAbis
+  /**
+   * The resolved version's typed contract ABIs, keyed by contract name (`Hub`, `VaultRouter`, ...). `SpokeRegistry`
+   * is the v3.3 registry ABI; reading it on a v3.2 context throws `UnsupportedForProtocolVersionError`.
+   */
+  contractAbis: ContextContractAbis
   /**
    * Pure-builder context (`@centrifuge/protocol`), present when the target
    * was a `PoolId` — builders take this, never a chainId alone.
@@ -982,20 +990,29 @@ export class Centrifuge {
 
   /**
    * Register an asset
+   *
+   * With a `poolId` the asset is registered on the origin chain's v3.3 Spoke, priced by its v3.3 MultiAdapter: each
+   * chain's v3.3 launch closed asset registration on v3.2 after copying v3.2's asset ids to v3.3. A pool that is not on
+   * v3.3 on the origin chain (its hub is on v3.2, or its migration is not activated or has not onboarded that chain) is
+   * refused before signing with an `AssetRegistrationClosedError`; it migrates, or finishes its migration, first.
+   * Without a `poolId` the asset is registered on the Spoke of the newest protocol version deployed on the origin chain.
    * @param originCentrifugeId - The centrifuge ID where the asset exists
    * @param registerOnCentrifugeId - The centrifuge ID where the asset should be registered
    * @param assetAddress - The address of the asset to register
    * @param tokenId - Optional token ID for ERC6909 assets
+   * @param options.poolId - The pool the asset is registered for; its hub must be on `registerOnCentrifugeId`
    */
   registerAsset(
     originCentrifugeId: CentrifugeId,
     registerOnCentrifugeId: CentrifugeId,
     assetAddress: HexString,
-    tokenId: number | bigint = 0
+    tokenId: number | bigint = 0,
+    options: { poolId?: PoolId } = {}
   ) {
     const self = this
     return this._transact(
-      (ctx) => self._registerAsset(ctx, originCentrifugeId, registerOnCentrifugeId, assetAddress, tokenId),
+      (ctx) =>
+        self._registerAsset(ctx, originCentrifugeId, registerOnCentrifugeId, assetAddress, tokenId, options.poolId),
       originCentrifugeId
     )
   }
@@ -1006,23 +1023,45 @@ export class Centrifuge {
     originCentrifugeId: CentrifugeId,
     registerOnCentrifugeId: CentrifugeId,
     assetAddress: HexString,
-    tokenId: number | bigint = 0
+    tokenId: number | bigint = 0,
+    poolId?: PoolId
   ) {
     assertCrosschainMessagingEnabled(originCentrifugeId)
     assertCrosschainMessagingEnabled(registerOnCentrifugeId)
+    // The RegisterAsset message goes to the hub on `registerOnCentrifugeId`, which a pool on another chain never reads.
+    if (poolId && poolId.centrifugeId !== registerOnCentrifugeId) {
+      throw new Error(
+        `Pool ${poolId} has its hub on centrifugeId ${poolId.centrifugeId}, but the asset would be registered on centrifugeId ${registerOnCentrifugeId}`
+      )
+    }
+    // A pool reads its assets through its own context on the origin chain, and only v3.3 still registers.
+    const poolContext = poolId ? await this.protocolContext({ poolId, centrifugeId: originCentrifugeId }) : null
+    if (poolId && poolContext?.protocolVersion !== PROTOCOL_VERSION_V3_3) {
+      throw new AssetRegistrationClosedError({ reason: 'poolNotOnV3_3', centrifugeId: originCentrifugeId, poolId })
+    }
 
     const [addresses, estimate] = await Promise.all([
-      this.protocolContext(originCentrifugeId),
-      this._estimate(originCentrifugeId, registerOnCentrifugeId, MessageType.RegisterAsset),
+      poolContext ?? this.protocolContext(originCentrifugeId),
+      this._estimate(
+        originCentrifugeId,
+        registerOnCentrifugeId,
+        poolId ? messageV3_3(MessageTypeV3_3.RegisterAsset, poolId) : MessageType.RegisterAsset
+      ),
     ])
     return yield* doTransaction('Register asset', ctx, () =>
-      ctx.walletClient.writeContract({
-        address: addresses.spoke,
-        abi: addresses.contractAbis.Spoke,
-        functionName: 'registerAsset',
-        args: [registerOnCentrifugeId, assetAddress, BigInt(tokenId), ctx.signingAddress],
-        value: estimate,
-      })
+      ctx.walletClient
+        .writeContract({
+          address: addresses.spoke,
+          abi: addresses.contractAbis.Spoke,
+          functionName: 'registerAsset',
+          args: [registerOnCentrifugeId, assetAddress, BigInt(tokenId), ctx.signingAddress],
+          value: estimate,
+        })
+        .catch((error: unknown) => {
+          throw addresses.protocolVersion === PROTOCOL_VERSION_V3_2 && revertedAssetRegistrationClosed(error)
+            ? new AssetRegistrationClosedError({ reason: 'closedOnV3_2', centrifugeId: originCentrifugeId })
+            : error
+        })
     )
   }
 
@@ -2803,7 +2842,11 @@ export class Centrifuge {
     /** Adapters to price the pool's batch against when the same transaction installs the pool's set. */
     pendingPoolAdapters?: readonly HexString[]
   ) {
-    return this._query(['estimate', fromCentrifugeId, toCentrifugeId, messageType, pendingPoolAdapters ?? null], () => {
+    // A `PoolId` serializes as `{}` in a query key, so the key names each message's pool by its id.
+    const messageKey = (Array.isArray(messageType) ? messageType : [messageType]).map((type) =>
+      typeof type === 'object' ? { ...type, poolId: type.poolId.toString() } : type
+    )
+    return this._query(['estimate', fromCentrifugeId, toCentrifugeId, messageKey, pendingPoolAdapters ?? null], () => {
       // A message targeting the sending chain itself is handled by the
       // `MessageDispatcher` as a direct local call, never through an adapter,
       // so there is nothing to pay for. `MultiAdapter.estimate` would sum over
