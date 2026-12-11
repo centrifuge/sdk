@@ -1579,6 +1579,18 @@ export interface SnapshotWatermark {
   rowKey: string;
 }
 
+/**
+ * One share token of a pool on one network where it is active: what a
+ * per-token, per-network setting (a bot workflow) is keyed by, and the address
+ * its hook is read from.
+ */
+export interface PoolToken {
+  tokenId: string;
+  symbol: string | null;
+  centrifugeId: string;
+  address: string;
+}
+
 /** Share-token display metadata (ingestion token-meta cache). */
 export interface TokenMeta {
   id: string;

@@ -143,7 +143,7 @@ import { Balance } from './utils/BigInt.js'
 import { parseMarketplaceCatalog } from './utils/catalog.js'
 import { assertCidMatchesContent } from './utils/cid.js'
 import { assertCrosschainMessagingEnabled } from './utils/crosschainHotfix.js'
-import { addEstimateBuffer, estimateBatchBridgeFee } from './utils/gas.js'
+import { addEstimateBuffer, estimateBatchBridgeFee, resolveGasService } from './utils/gas.js'
 import { generateShareClassSalt, randomUint } from './utils/index.js'
 import { createPinning, getUrlFromHash, ipfsPathFromHash, isTrustedGatewayUrl } from './utils/ipfs.js'
 import { hashKey } from './utils/query.js'
@@ -2872,14 +2872,15 @@ export class Centrifuge {
           : fromCentrifugeId
 
       return combineLatest([this.protocolContext(source), this.getClient(fromCentrifugeId)]).pipe(
-        switchMap(([{ multiAdapter, gasService, contractAbis, protocolVersion }, publicClient]) => {
+        switchMap(async ([ctx, publicClient]) => {
+          const { multiAdapter, contractAbis, protocolVersion } = ctx
           const gasMessagePayloads = types.map((type) => {
             return emptyMessage(type, protocolVersion)
           })
 
           return estimateBatchBridgeFee({
             publicClient,
-            gasService,
+            gasService: await resolveGasService(publicClient, ctx),
             multiAdapter,
             abis: contractAbis,
             gasMessagePayloads,

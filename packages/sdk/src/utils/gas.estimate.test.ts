@@ -2,7 +2,7 @@ import { ABIS_V3_2 } from '@centrifuge/protocol'
 import { expect } from 'chai'
 import sinon from 'sinon'
 import { MessageType, emptyMessage } from '../types/transaction.js'
-import { estimateBatchBridgeFee } from './gas.js'
+import { estimateBatchBridgeFee, GasServiceUnknownError, resolveGasService } from './gas.js'
 import { PoolId } from './types.js'
 
 const GAS_SERVICE = '0x1111111111111111111111111111111111111111'
@@ -311,5 +311,86 @@ describe('utils/gas pending pool adapters', () => {
 
     const lz = readContract.getCalls().find((call) => call.args[0].address === LZ_ADAPTER)!.args[0]
     expect(lz.args[1]).to.equal(`0x0101${poolAMessages[0].slice(2)}`)
+  })
+})
+
+describe('utils/gas resolveGasService', () => {
+  const GATEWAY = '0x3333333333333333333333333333333333333333'
+  const LIVE_GAS_SERVICE = '0x4444444444444444444444444444444444444444'
+
+  it("on v3.3 reads the GasService the Gateway sends with, not the book's", async () => {
+    const readContract = sinon.stub().resolves(LIVE_GAS_SERVICE)
+
+    const address = await resolveGasService({ readContract } as any, {
+      protocolVersion: '3.3',
+      gateway: GATEWAY,
+      gasService: GAS_SERVICE,
+    })
+
+    expect(address).to.equal(LIVE_GAS_SERVICE)
+    expect(readContract.callCount).to.equal(1)
+    expect(readContract.calledWithMatch({ address: GATEWAY, functionName: 'messageGas' })).to.equal(true)
+  })
+
+  it('on v3.3 reads the Gateway again on every call, so a swapped GasService is picked up', async () => {
+    const readContract = sinon.stub()
+    readContract.onCall(0).resolves(GAS_SERVICE)
+    readContract.onCall(1).resolves(LIVE_GAS_SERVICE)
+    const ctx = { protocolVersion: '3.3', gateway: GATEWAY } as const
+
+    expect(await resolveGasService({ readContract } as any, ctx)).to.equal(GAS_SERVICE)
+    expect(await resolveGasService({ readContract } as any, ctx)).to.equal(LIVE_GAS_SERVICE)
+  })
+
+  it('on v3.3 refuses a context without a Gateway instead of falling back to the book', async () => {
+    const readContract = sinon.stub()
+
+    const error = await resolveGasService({ readContract } as any, {
+      protocolVersion: '3.3',
+      gasService: GAS_SERVICE,
+    }).then(
+      () => null,
+      (e: unknown) => e
+    )
+
+    expect(error).to.be.instanceOf(GasServiceUnknownError)
+    expect(readContract.called).to.equal(false)
+  })
+
+  it('on v3.3 refuses a zero address from messageGas(), naming the Gateway', async () => {
+    const readContract = sinon.stub().resolves('0x0000000000000000000000000000000000000000')
+
+    const error = await resolveGasService({ readContract } as any, { protocolVersion: '3.3', gateway: GATEWAY }).then(
+      () => null,
+      (e: unknown) => e as Error
+    )
+
+    expect(error).to.be.instanceOf(GasServiceUnknownError)
+    expect(error?.message).to.contain(GATEWAY)
+  })
+
+  it("on v3.2, whose Gateway names no GasService, takes the book's", async () => {
+    const readContract = sinon.stub()
+
+    const address = await resolveGasService({ readContract } as any, {
+      protocolVersion: '3.2',
+      gateway: GATEWAY,
+      gasService: GAS_SERVICE,
+    })
+
+    expect(address).to.equal(GAS_SERVICE)
+    expect(readContract.called).to.equal(false)
+  })
+
+  it('on v3.2 refuses a chain the book lists no GasService for', async () => {
+    const error = await resolveGasService({ readContract: sinon.stub() } as any, {
+      protocolVersion: '3.2',
+      gateway: GATEWAY,
+    }).then(
+      () => null,
+      (e: unknown) => e
+    )
+
+    expect(error).to.be.instanceOf(GasServiceUnknownError)
   })
 })

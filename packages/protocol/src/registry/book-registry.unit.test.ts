@@ -47,6 +47,20 @@ function bookWithoutV33(): AddressBook {
   return { ...book, bookId: bookIdOf(book) };
 }
 
+/** The baked book with `gasService` removed from every `v3.3.0` stack and `bookId` recomputed. */
+function bookWithoutV33GasService(): AddressBook {
+  const book = structuredClone(addressBook);
+  for (const network of Object.values(book.networks)) {
+    for (const chain of Object.values(network.chains)) {
+      const stack = chain.stacks["v3.3.0"];
+      if (stack) {
+        delete stack.gasService;
+      }
+    }
+  }
+  return { ...book, bookId: bookIdOf(book) };
+}
+
 describe("deploymentDataFromAddressBook", () => {
   it("reads the baked book into the default data", () => {
     expect(deploymentDataFromAddressBook(addressBook)).toEqual(
@@ -71,6 +85,17 @@ describe("deploymentDataFromAddressBook", () => {
 
     expect(Object.keys(data.testnet!)).toEqual([PROTOCOL_VERSION_V3_2]);
     expect(Object.keys(data.testnet!)).not.toContain(PROTOCOL_VERSION_V3_3);
+  });
+
+  it("serves a v3.3 stack without a gasService, which a chain's Gateway names at run time", () => {
+    const data = deploymentDataFromAddressBook(bookWithoutV33GasService());
+
+    const v33 = data.testnet![PROTOCOL_VERSION_V3_3]![1]!.contracts;
+    expect(v33.gasService).toBeUndefined();
+    expect(v33.gateway).toBe(
+      DEFAULT_DEPLOYMENT_DATA.testnet![PROTOCOL_VERSION_V3_3]![1]!.contracts
+        .gateway,
+    );
   });
 
   it("refuses a book none of whose stacks is a served version", () => {
