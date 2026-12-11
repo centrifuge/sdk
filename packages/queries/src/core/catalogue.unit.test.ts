@@ -488,6 +488,7 @@ describe("query catalogue (core)", () => {
       "tokenSnapshots",
       "holdingEscrowSnapshots",
       "tokensById",
+      "poolTokens",
       // Tokenizations: the two entries with their own REST routes.
       "blockchains",
       "tokenInstances",

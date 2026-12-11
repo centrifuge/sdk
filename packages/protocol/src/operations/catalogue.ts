@@ -12,8 +12,11 @@ function poolAction(
   id: string,
   name: string,
   calls: readonly OperationCall[],
+  eventKinds?: readonly string[],
 ): OperationEntry {
-  return { id, name, calls, poolAction: id };
+  return eventKinds === undefined
+    ? { id, name, calls, poolAction: id }
+    : { id, name, calls, poolAction: id, eventKinds };
 }
 
 function hub(fn: string, name: string, kind?: string): OperationEntry {
@@ -28,9 +31,9 @@ function audit(action: string, name: string): OperationEntry {
   return { id: action, name, calls: [], auditActions: [action] };
 }
 
-// Calls are what `builders/` encode on any served version: v3.2 sends order actions to the
+// Calls are what `builders/` and the SDK encode on any served version: v3.2 sends order actions to the
 // BatchRequestManager and holdings through the BalanceSheet; v3.3 sends them as `Hub.managerCall`
-// and through the Spoke.
+// and through the Spoke. A hook manager sends member writes to the token's hook (`RestrictionManager`).
 const POOL_ACTIONS: readonly OperationEntry[] = [
   poolAction("updatePoolMetadata", "Pool metadata update", [
     hubCall("setPoolMetadata"),
@@ -77,15 +80,33 @@ const POOL_ACTIONS: readonly OperationEntry[] = [
     hubCall("updateSharePrice"),
     hubCall("notifySharePrice"),
   ]),
-  poolAction("updateMember", "Member update", [
-    hubCall("updateRestriction", "Member"),
-  ]),
-  poolAction("freezeMember", "Member freeze", [
-    hubCall("updateRestriction", "Freeze"),
-  ]),
-  poolAction("unfreezeMember", "Member unfreeze", [
-    hubCall("updateRestriction", "Unfreeze"),
-  ]),
+  poolAction(
+    "updateMember",
+    "Member update",
+    [
+      hubCall("updateRestriction", "Member"),
+      call("RestrictionManager", "updateMember"),
+    ],
+    ["whitelisted", "unwhitelisted"],
+  ),
+  poolAction(
+    "freezeMember",
+    "Member freeze",
+    [
+      hubCall("updateRestriction", "Freeze"),
+      call("RestrictionManager", "freeze"),
+    ],
+    ["frozen"],
+  ),
+  poolAction(
+    "unfreezeMember",
+    "Member unfreeze",
+    [
+      hubCall("updateRestriction", "Unfreeze"),
+      call("RestrictionManager", "unfreeze"),
+    ],
+    ["unfrozen"],
+  ),
   poolAction("crosschainTransferShares", "Share transfer", [
     call("Spoke", "crosschainTransferShares"),
   ]),
@@ -177,6 +198,10 @@ export const AUDIT_ACTION_NAMES = {
   POOL_INVITE_REVOKED: "Pool invite revoked",
   TRANSFER_AGENT_ROLE_ASSIGNED: "Transfer agent role assigned",
   TRANSFER_AGENT_ROLE_REVOKED: "Transfer agent role revoked",
+  POOL_WORKFLOW_REQUESTED: "Pool workflow requested",
+  POOL_WORKFLOW_DISABLED: "Pool workflow disabled",
+  TODO_CLOSED: "To-do closed",
+  CASE_DECIDED: "Case decided",
   POOL_PERMISSION_OVERRIDE_SET: "Pool permission override set",
   POOL_PERMISSION_OVERRIDE_REMOVED: "Pool permission override removed",
   USER_PERMISSION_GRANT_SET: "User permission grant set",
@@ -271,10 +296,41 @@ const FEED_ACTIONS: readonly OperationEntry[] = FEED_ACTION_IDS.map((id) => ({
   calls: [],
 }));
 
-/** Every operation, once: the backend's pool actions, the Hub functions, the audit actions and the feed actions. */
+// Investor event kinds with no on-chain call of their own; `whitelisted`, `unwhitelisted`, `frozen` and
+// `unfrozen` are instances of the member pool actions above.
+const INVESTOR_EVENT_NAMES = {
+  record_created: "Investor record creation",
+  record_claimed: "Investor record claim",
+  wallet_linked: "Investor wallet link",
+  accreditation_letter_stored: "Accreditation letter storage",
+  path_assigned: "Conversion path assignment",
+  document_signed: "Document signature",
+  company_details_stored: "Company details storage",
+  owner_inquiry_created: "Owner inquiry creation",
+  persona_completed: "Persona completion",
+  case_opened: "Case opening",
+  case_sent_to_review: "Case sent to review",
+  case_approved: "Case approval",
+  case_rejected: "Case rejection",
+  case_reused: "Case reuse",
+  document_uploaded: "Document upload",
+  record_deleted: "Investor record deletion",
+} as const;
+
+const INVESTOR_EVENTS: readonly OperationEntry[] = Object.entries(
+  INVESTOR_EVENT_NAMES,
+).map(([kind, name]) => ({
+  id: `investor.${kind}`,
+  name,
+  calls: [],
+  eventKinds: [kind],
+}));
+
+/** Every operation, once: the backend's pool actions, the Hub functions, the audit actions, the feed actions and the investor events. */
 export const OPERATION_CATALOGUE: readonly OperationEntry[] = [
   ...POOL_ACTIONS,
   ...HUB_FUNCTIONS,
   ...AUDIT_ACTIONS,
   ...FEED_ACTIONS,
+  ...INVESTOR_EVENTS,
 ];

@@ -1,4 +1,4 @@
-import { ABIS_V3_2, emptyMessageV3_3 } from '@centrifuge/protocol'
+import { ABIS_V3_2, ABIS_V3_3, emptyMessageV3_3 } from '@centrifuge/protocol'
 import { expect } from 'chai'
 import { of } from 'rxjs'
 import sinon from 'sinon'
@@ -49,6 +49,38 @@ describe('Centrifuge._estimate', () => {
 
     expect(estimate).to.equal(1165n)
     expect(readContract.called).to.equal(true)
+  })
+
+  it('on v3.3 prices against the GasService the sending Gateway names, not the one in the book', async () => {
+    const centrifuge = new Centrifuge({ environment: 'testnet' })
+    const gateway = randomAddress()
+    const bookGasService = randomAddress()
+    const liveGasService = randomAddress()
+    const readContract = sinon.stub()
+    readContract.withArgs(sinon.match({ address: gateway, functionName: 'messageGas' })).resolves(liveGasService)
+    readContract.withArgs(sinon.match({ functionName: 'messageOverallGasLimit' })).resolves(100n)
+    readContract.withArgs(sinon.match({ functionName: 'maxBatchGasLimit' })).resolves(500n)
+    readContract.withArgs(sinon.match({ functionName: 'estimate' })).resolves(777n)
+
+    sinon.stub(centrifuge as any, 'protocolContext').returns(
+      of({
+        gateway,
+        gasService: bookGasService,
+        multiAdapter: randomAddress(),
+        contractAbis: ABIS_V3_3,
+        protocolVersion: '3.3',
+      } as any)
+    )
+    sinon.stub(centrifuge as any, 'getClient').returns(of({ readContract } as any))
+
+    await centrifuge._estimate(1, 2, { type: MessageType.NotifyPool, poolId })
+
+    const gasReads = readContract
+      .getCalls()
+      .map((call) => call.args[0])
+      .filter((args) => ['messageOverallGasLimit', 'maxBatchGasLimit'].includes(args.functionName))
+    expect(gasReads).to.have.length.greaterThan(0)
+    expect(gasReads.every((args) => args.address === liveGasService)).to.equal(true)
   })
 
   it('prices a v3.3-only message on the v3.3 stack of the sending chain, even for a pool that still resolves to v3.2', async () => {
@@ -124,13 +156,14 @@ describe('Centrifuge._estimate', () => {
   function v3_3Route(centrifuge: Centrifuge) {
     sinon.stub(centrifuge as any, 'protocolContext').returns(
       of({
-        gasService: randomAddress(),
+        gateway: randomAddress(),
         multiAdapter: randomAddress(),
         contractAbis: ABIS_V3_2,
         protocolVersion: '3.3',
       } as any)
     )
     const readContract = sinon.stub()
+    readContract.withArgs(sinon.match({ functionName: 'messageGas' })).resolves(randomAddress())
     readContract.withArgs(sinon.match({ functionName: 'messageOverallGasLimit' })).resolves(100n)
     readContract.withArgs(sinon.match({ functionName: 'maxBatchGasLimit' })).resolves(500n)
     readContract.withArgs(sinon.match({ functionName: 'estimate' })).resolves(777n)

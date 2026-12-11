@@ -40,6 +40,7 @@ import type {
   ShareYieldSnapshot,
   SnapshotWatermark,
   TokenInstance,
+  PoolToken,
   TokenMeta,
   TokenSnapshot,
   Vault,
@@ -338,6 +339,17 @@ export const catalogue = {
   tokenInstances: defineQuery<TokenInstance[]>()(
     "tokenInstances",
     z.object({ tokenId: tokenIdParam }).strict(),
+  ),
+
+  /**
+   * The share tokens of a pool, one row per deployed network, stub share
+   * classes left out. No page bound: a pool has a handful of share classes on
+   * a handful of networks, and a caller keyed by token and network needs all
+   * of them to tell a known token from an unknown one.
+   */
+  poolTokens: defineQuery<PoolToken[]>()(
+    "poolTokens",
+    z.object({ poolId: poolIdParam }).strict(),
   ),
 
   /**

@@ -6280,6 +6280,7 @@ export class ShareClass extends Entity {
         };
     }[]>;
     freezeMember(address: HexString, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
+    freezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId): Transaction;
     holders(options?: {
         limit?: number;
         offset?: number;
@@ -6449,10 +6450,12 @@ export class ShareClass extends Entity {
         to?: Date;
     }): Query<SharePriceUpdate[]>;
     unfreezeMember(address: HexString, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
+    unfreezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId): Transaction;
     updateHook(centrifugeId: CentrifugeId, hook: HexString): Transaction;
     updateHookAndValuation(centrifugeId: CentrifugeId, hook?: HexString, valuation?: HexString): Transaction;
     updateHookManager(centrifugeId: CentrifugeId, manager: HexString, canManage?: boolean): Transaction;
     updateMember(address: HexString, validUntil: number, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
+    updateMemberAsHookManager(address: HexString, validUntil: number, centrifugeId: CentrifugeId): Transaction;
     updateMembers(members: {
         address: HexString;
         validUntil: number;

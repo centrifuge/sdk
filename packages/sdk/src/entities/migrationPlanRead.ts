@@ -34,6 +34,7 @@ import {
   type MigrationRampId,
 } from './migrationLanes.js'
 import { clientReader, present } from './MigrationInputs.js'
+import { resolveGasService } from '../utils/gas.js'
 import { isV3_3, requireContract } from '../utils/protocolVersion.js'
 import { parseAbi, parseAbiItem } from 'viem'
 import {
@@ -379,14 +380,12 @@ export class LiveDriver implements MigrationPlanDriver {
           this.client(this.hub),
           this.client(centrifugeId),
         ])
-        const configured = hubCtx.gasService
-          ? ((await hubClient.readContract({
-              address: hubCtx.gasService,
-              abi: hubCtx.contractAbis.GasService,
-              functionName: 'maxBatchGasLimit',
-              args: [centrifugeId],
-            } as any)) as bigint)
-          : 0n
+        const configured = await hubClient.readContract({
+          address: await resolveGasService(hubClient, hubCtx),
+          abi: ABIS_V3_3.GasService,
+          functionName: 'maxBatchGasLimit',
+          args: [centrifugeId],
+        })
         const block = await client.getBlock()
         const { blockGasLimit, smallBlockGasLimit } = blockGasLimits(this.facade(centrifugeId).chainId, block.gasLimit)
         let adapterCap = 0n

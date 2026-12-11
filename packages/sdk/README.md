@@ -21,7 +21,7 @@ A fully typed JavaScript client to interact with the [Centrifuge](https://centri
    - [Debugging](#debugging)
 5. [Contributing](#contributing)
    - [Docs](#docs)
-   - [PR Conventions & Versioning](#pr-naming-convention--versioning)
+   - [Pull Requests & Releases](#pull-requests--releases)
 6. [License](#license)
 
 ---
@@ -310,13 +310,11 @@ curl -X DELETE http://localhost:8544
 
 Detailed user & developer documentation is maintained in the [documentation repository](https://github.com/centrifuge/documentation/tree/main/docs/developer/centrifuge-sdk).
 
-#### PR Naming Convention & Versioning
+#### Pull Requests & Releases
 
-PR titles & commits should follow Conventional Commits style.
+PR titles and commits follow Conventional Commits. A change to the published package carries a changeset that names its semver bump (major, minor or patch) and its changelog entry. There are no release labels.
 
-Use semantic versioning: tags/releases should be one of major, minor, patch.
-
-If no release is needed, label as no-release.
+Releases are cut in [centrifuge/sdk](https://github.com/centrifuge/sdk). When a raised version reaches its `main`, CI stages that version on npm with provenance, and it becomes installable once an npm maintainer approves it with 2FA. That repository's [.github/DOCS.md](https://github.com/centrifuge/sdk/blob/main/.github/DOCS.md) describes the process.
 
 ### License
 

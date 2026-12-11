@@ -118,6 +118,20 @@ describe("operationByCall", () => {
     }
   });
 
+  it("lists the hook call a hook manager sends for each member action, which no Hub function entry answers", () => {
+    for (const [action, fn] of [
+      ["updateMember", "updateMember"],
+      ["freezeMember", "freeze"],
+      ["unfreezeMember", "unfreeze"],
+    ] as const) {
+      expect(operationByPoolAction(action)?.calls).toContainEqual({
+        contract: "RestrictionManager",
+        function: fn,
+      });
+      expect(operationByCall("RestrictionManager", fn)).toBeNull();
+    }
+  });
+
   it("returns null for a function or contract with no Hub function entry", () => {
     expect(operationByCall("Hub", "noSuchFunction")).toBeNull();
     expect(
@@ -162,11 +176,27 @@ describe("lookups", () => {
     ]);
   });
 
-  it("returns null for anything unknown, and for hook calls and event kinds no entry carries yet", () => {
+  it("names each investor event kind once, the on-chain ones by their member pool action", () => {
+    expect(operationByEventKind("whitelisted")?.id).toBe("updateMember");
+    expect(operationByEventKind("unwhitelisted")?.id).toBe("updateMember");
+    expect(operationByEventKind("frozen")?.id).toBe("freezeMember");
+    expect(operationByEventKind("unfrozen")?.id).toBe("unfreezeMember");
+    expect(operationByEventKind("case_opened")).toMatchObject({
+      id: "investor.case_opened",
+      name: "Case opening",
+      calls: [],
+    });
+    const kinds = OPERATION_CATALOGUE.flatMap(
+      (entry) => entry.eventKinds ?? [],
+    );
+    expect(new Set(kinds).size).toBe(kinds.length);
+  });
+
+  it("returns null for anything unknown, and for hook calls no entry carries yet", () => {
     expect(operationById("nope")).toBeNull();
     expect(operationByPoolAction("nope")).toBeNull();
     expect(operationByAuditAction("NOPE")).toBeNull();
     expect(operationByHookCall("freeze")).toBeNull();
-    expect(operationByEventKind("frozen")).toBeNull();
+    expect(operationByEventKind("nope")).toBeNull();
   });
 });

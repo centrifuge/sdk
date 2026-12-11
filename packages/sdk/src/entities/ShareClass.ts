@@ -102,6 +102,7 @@ import {
 import { BalanceSheet } from './BalanceSheet.js'
 import { Entity } from './Entity.js'
 import type { Pool } from './Pool.js'
+import { isNoAnswer } from '../utils/adapters.js'
 import { assetDecimalsByAssetId } from '../utils/assetDecimals.js'
 import { notifyAssetPriceCall, PoolNetwork, VaultManagerTrustedCall } from './PoolNetwork.js'
 import { SHARE_PRICE_UPDATES_POLL_INTERVAL, sharePriceUpdatesBound, toSharePriceUpdates } from './sharePriceUpdates.js'
@@ -3052,6 +3053,109 @@ export class ShareClass extends Entity {
         messages: { [centrifugeId]: [{ type: MessageType.UpdateRestriction, poolId: self.pool.id }] },
       })
     }, this.pool.centrifugeId)
+  }
+
+  /**
+   * Update a member of the share class by calling the token's hook directly, signed by a hook manager of the token
+   * (granted with {@link ShareClass.updateHookManager}) or a ward of the hook. Sent on `centrifugeId`, with no hub
+   * message and no hub policy, so it also works while cross-chain messaging to that network is disabled. Never routed
+   * to the backend.
+   * @param address Address of the investor
+   * @param validUntil Time in seconds from Unix epoch until the investor is valid; not before now
+   * @param centrifugeId Centrifuge ID of the network whose share token's hook is called
+   */
+  updateMemberAsHookManager(address: HexString, validUntil: number, centrifugeId: CentrifugeId) {
+    return this.#callHookAsManager('Update member', centrifugeId, { functionName: 'updateMember', address, validUntil })
+  }
+
+  /**
+   * Freeze a member of the share class by calling the token's hook directly, as
+   * {@link ShareClass.updateMemberAsHookManager} does.
+   * @param address Address to freeze
+   * @param centrifugeId Centrifuge ID of the network whose share token's hook is called
+   */
+  freezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId) {
+    return this.#callHookAsManager('Freeze member', centrifugeId, { functionName: 'freeze', address })
+  }
+
+  /**
+   * Unfreeze a member of the share class by calling the token's hook directly, as
+   * {@link ShareClass.updateMemberAsHookManager} does.
+   * @param address Address to unfreeze
+   * @param centrifugeId Centrifuge ID of the network whose share token's hook is called
+   */
+  unfreezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId) {
+    return this.#callHookAsManager('Unfreeze member', centrifugeId, { functionName: 'unfreeze', address })
+  }
+
+  #callHookAsManager(
+    title: string,
+    centrifugeId: CentrifugeId,
+    call:
+      | { functionName: 'updateMember'; address: HexString; validUntil: number }
+      | { functionName: 'freeze' | 'unfreeze'; address: HexString }
+  ) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      // The hook reverts InvalidValidUntil for a past instant.
+      if (call.functionName === 'updateMember' && call.validUntil < Math.floor(Date.now() / 1000)) {
+        throw new Error(`${title}: validUntil ${call.validUntil} is before now`)
+      }
+
+      const spokeCtx = await self._root.protocolContext({ poolId: self.pool.id, centrifugeId })
+      const client = ctx.publicClient
+      const registry = spokeReadTarget(spokeCtx)
+      // v3.2's Spoke reverts for a share class it does not know; v3.3's SpokeRegistry answers zero.
+      const token = await client
+        .readContract({
+          address: registry.address,
+          abi: registry.abi,
+          functionName: 'shareToken',
+          args: [self.pool.id.raw, self.id.raw],
+        })
+        .catch((error: unknown) => {
+          if (error instanceof BaseError && error.walk(isNoAnswer) !== null) return zeroAddress
+          throw error
+        })
+      if (token.toLowerCase() === zeroAddress) {
+        throw new Error(`${title}: share class ${self.id} has no share token on centrifuge network ${centrifugeId}`)
+      }
+      const hook = await client.readContract({ address: token, abi: STANDARD_ABIS.Currency, functionName: 'hook' })
+      if (hook.toLowerCase() === zeroAddress) {
+        throw new Error(`${title}: share class ${self.id} has no hook on centrifuge network ${centrifugeId}`)
+      }
+
+      const abi = spokeCtx.contractAbis.RestrictionManager
+      const signer = ctx.signingAddress
+      const [isManager, ward] = await Promise.all([
+        client
+          .readContract({ address: hook, abi, functionName: 'manager', args: [token, signer] })
+          // A hook without hook managers (no `manager` view) has only its wards.
+          .catch((error: unknown) => {
+            if (error instanceof BaseError && error.walk(isNoAnswer) !== null) return false
+            throw error
+          }),
+        client.readContract({ address: hook, abi, functionName: 'wards', args: [signer] }),
+      ])
+      if (!isManager && ward !== 1n) {
+        throw new Error(
+          `${title}: ${signer} is neither a hook manager of share token ${token} nor a ward of its hook ${hook} on ` +
+            `centrifuge network ${centrifugeId}`
+        )
+      }
+
+      yield* wrapTransaction(title, ctx, {
+        contract: hook,
+        data:
+          call.functionName === 'updateMember'
+            ? encodeFunctionData({
+                abi,
+                functionName: 'updateMember',
+                args: [token, call.address, BigInt(call.validUntil)],
+              })
+            : encodeFunctionData({ abi, functionName: call.functionName, args: [token, call.address] }),
+      })
+    }, centrifugeId)
   }
 
   /**
