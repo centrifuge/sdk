@@ -21,7 +21,7 @@ A fully typed JavaScript client to interact with the [Centrifuge](https://centri
    - [Debugging](#debugging)
 5. [Contributing](#contributing)
    - [Docs](#docs)
-   - [PR Conventions & Versioning](#pr-naming-convention--versioning)
+   - [Pull Requests & Releases](#pull-requests--releases)
 6. [License](#license)
 
 ---
@@ -291,13 +291,11 @@ docker compose down -v
 
 Detailed user & developer documentation is maintained in the [documentation repository](https://github.com/centrifuge/documentation/tree/main/docs/developer/centrifuge-sdk).
 
-#### PR Naming Convention & Versioning
+#### Pull Requests & Releases
 
-PR titles & commits should follow Conventional Commits style.
+The SDK is developed in a private monorepo and arrives here through an automated mirror pull request. A pull request that changes SDK code in this repository fails the `mirror-guard` check; only `.github/`, `docs/`, `README.md`, `LICENSE` and `.npmrc` change here directly. To propose an SDK change, open an issue. Pull request titles follow Conventional Commits.
 
-Use semantic versioning: tags/releases should be one of major, minor, patch.
-
-If no release is needed, label as no-release.
+A version is released when a mirror pull request that raises the version in `packages/sdk/package.json` is merged. CI stages that version on npm with provenance, and it becomes installable once an npm maintainer approves it with 2FA. There are no release labels. See [.github/DOCS.md](.github/DOCS.md) for the full process.
 
 ### License
 
