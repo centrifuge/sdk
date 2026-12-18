@@ -790,7 +790,9 @@ describe('MigrationPreCheck', () => {
 
     it('keeps a refusal of an unknown target at info, since the fork walk and not the view decides the move (AS38)', async () => {
       const rows = inSection((await run(held())).rows, 'spoke.escrow.foreign')
-      expect(rows.map((row) => [row.code, row.severity])).to.deep.equal([['spoke.escrow.foreign.notOursRefuses', 'info']])
+      expect(rows.map((row) => [row.code, row.severity])).to.deep.equal([
+        ['spoke.escrow.foreign.notOursRefuses', 'info'],
+      ])
     })
 
     it('reports a hook that does not answer the probe as a non-blocking warn, not as a refusal', async () => {
@@ -1142,6 +1144,22 @@ describe('MigrationPreCheck', () => {
       const report = await sweep(world(), { gatewayLogsFromBlock: GATEWAY_DEPLOYED }, null, [])
       expect(sweepStop(report).map((row) => row.severity)).to.deep.equal(['stop'])
       expect(report.notes.map((note) => note.code)).to.not.include('spoke.managers.gatewaySweep')
+    })
+
+    it('skips the sweep once the offboard landed, so a sweep that would fail is no stop', async () => {
+      for (const phase of [3, 4]) {
+        const report = await sweep(world({ spokePhase: { [`${SPOKE}:${POOL.raw}`]: phase } }), {}, null)
+        expect(sweepStop(report), `phase ${phase}`).to.deep.equal([])
+        const codes = report.notes.map((note) => note.code)
+        expect(codes).to.include('spoke.managers.gatewaySweepSkipped')
+        expect(codes).to.not.include('spoke.managers.gatewaySweep')
+      }
+    })
+
+    it('still sweeps a frozen spoke, before the offboard removed the managers', async () => {
+      const report = await sweep(world({ spokePhase: { [`${SPOKE}:${POOL.raw}`]: 2 } }), {}, null)
+      expect(sweepStop(report).map((row) => row.severity)).to.deep.equal(['stop'])
+      expect(report.notes.map((note) => note.code)).to.not.include('spoke.managers.gatewaySweepSkipped')
     })
 
     it('takes an empty sweep from the verified deployment block as a measurement', async () => {

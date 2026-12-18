@@ -64,6 +64,7 @@ export type {
   RouterBridgerSpoke,
 } from './entities/migrationSettleRead.js'
 export type { PolicyUpdateRequest, PolicyUpdateResult } from './entities/OnchainPM.js'
+export type { OnchainPMExecution } from './entities/onchainPmExecutions.js'
 export type { WorkflowPolicyLeaf, WorkflowPolicyResetPreview } from './entities/workflowPolicyRoot.js'
 export * from './entities/OnOffRampManager.js'
 export * from './entities/Pool.js'
@@ -100,13 +101,42 @@ export type {
 } from './entities/crosschainMessages.js'
 export {
   CROSSCHAIN_MESSAGE_DESCRIPTION_COMPLETE,
+  crosschainMessageFields,
   describeCrosschainMessage,
   isCrosschainMessageDescriptionComplete,
 } from './entities/crosschainMessageDescription.js'
 export type {
   CrosschainMessageDescriptionContext,
+  CrosschainMessageField,
+  CrosschainMessageTokenLabel,
   DescribableCrosschainMessage,
 } from './entities/crosschainMessageDescription.js'
+export type {
+  PoolsFilter,
+  PoolsInclude,
+  PoolsIncludedField,
+  PoolsIncludeFlag,
+  PoolSummaryCurrency,
+  PoolSummaryDetails,
+  PoolWithInclude,
+  ShareClassOrderTotals,
+  ShareClassOrderTotalsEntry,
+  ShareClassSummary,
+} from './entities/poolSummaries.js'
+export { decodeManagerCall, describeManagerCall, managerCallFields } from './entities/managerCallDescription.js'
+export { describeHubCall, type HubCallDescription } from './entities/hubCallDescription.js'
+export type { TokenTransaction, TokenTransactions, TokenTransactionType } from './entities/tokenTransactions.js'
+export type {
+  DecodedManagerCall,
+  ManagerCallDirection,
+  ManagerCallTargetKind,
+} from './entities/managerCallDescription.js'
+export type {
+  AdapterVerification,
+  AdapterVerificationStage,
+  AdapterVerifier,
+  AdapterVerifierStatus,
+} from './utils/adapterVerifications.js'
 export * from './entities/PoolNetwork.js'
 export * from './entities/Reports/PoolReports.js'
 export * from './entities/Reports/PoolShareYieldsReport.js'
@@ -130,6 +160,7 @@ export {
   AdapterVersionMismatchError,
   AssetRegistrationClosedError,
   AuthorizationFoldError,
+  BridgeHookMismatchError,
   BridgeLimitError,
   BridgeNotEnabledError,
   CentrifugeError,
@@ -286,7 +317,7 @@ export type {
   PoolAuthorizationList,
   SkippedAuthorization,
 } from './utils/authorizationFold.js'
-export type { BridgeLimit } from './utils/bridgeLimit.js'
+export type { BridgeLimit, BridgeTransfer } from './utils/bridgeLimit.js'
 
 export { UnsafeMainnetAddressBookError } from './addressBook.js'
 export { AddressBookAbiMismatchError } from '@centrifuge/protocol'

@@ -264,6 +264,48 @@ describe('entities/OnchainPM', () => {
       })
     })
 
+    describe('executeAccountingBatch', () => {
+      it('builds each execute with no value on its payable actions and sends the fees with the multicall', async () => {
+        const centrifuge = new Centrifuge({ environment: 'testnet' })
+        sinon.stub(centrifuge as any, 'protocolContext').returns(makeThenable(of({ contractAbis: ABI })))
+        sinon.stub(centrifuge as any, '_estimate').returns(of(123n))
+        const pool = new Pool(centrifuge, poolId.raw)
+        sinon.stub(pool, '_escrow').returns(of(REFUND) as any)
+        const network = new PoolNetwork(centrifuge, pool, CENTRIFUGE_ID)
+        const onchainPM = new OnchainPM(centrifuge, network, ONCHAIN_PM)
+        const submit = { target: '$target', selector: 'function submitQueuedAssets()', inputs: [], valueNonZero: true }
+        const workflow = {
+          workflowRef: 'submit_twice',
+          name: 'Submit twice',
+          template: 't',
+          chainId: 1,
+          variables: { target: HUB },
+          workflowId: `0x${'0'.repeat(64)}`,
+          version: 1,
+          actions: [submit, submit],
+          templates: { t: { variables: [], actions: [] } },
+        } as any
+
+        const built = await centrifuge.buildOnly(
+          onchainPM.executeAccountingBatch({
+            policy: [{ workflow, configurableValues: {} }],
+            run: [0],
+            strategist: STRATEGIST,
+            scId: SC_ID,
+          }),
+          { fromAddress: STRATEGIST }
+        )
+
+        const multicall = decodeFunctionData({ abi: ABI.OnchainPM, data: built.data })
+        expect(multicall.functionName).to.equal('multicall')
+        const execute = decodeFunctionData({ abi: ABI.OnchainPM, data: (multicall.args as any)[0][0] })
+        const state = (execute.args as any)[1] as HexString[]
+        expect(state.filter((slot) => BigInt(slot) === 123n)).to.deep.equal([])
+        expect(state.filter((slot) => BigInt(slot) === 0n)).to.have.length(2)
+        expect(built.value).to.equal(246n)
+      })
+    })
+
     describe('bridger role', () => {
       const SPOKE_REGISTRY = '0x8888888888888888888888888888888888888888' as HexString
       const SHARE_POOL = PoolId.from(CENTRIFUGE_ID, 9)

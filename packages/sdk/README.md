@@ -21,7 +21,7 @@ A fully typed JavaScript client to interact with the [Centrifuge](https://centri
    - [Debugging](#debugging)
 5. [Contributing](#contributing)
    - [Docs](#docs)
-   - [PR Conventions & Versioning](#pr-naming-convention--versioning)
+   - [Pull Requests & Releases](#pull-requests--releases)
 6. [License](#license)
 
 ---
@@ -178,17 +178,14 @@ Filtering is supported:
 
 ```typescript
 type ReportFilter = {
-  from?: string // e.g. '2024-01-01'
-  to?: string // e.g. '2024-01-31'
+  from?: number // milliseconds since the epoch, inclusive
+  to?: number // milliseconds since the epoch, inclusive
   groupBy?: 'day' | 'month' | 'quarter' | 'year'
 }
 
-const fromNum = toUTCEpoch(filters.from, unit)
-const toNum = toUTCEpoch(filters.to, unit)
-
 const report = await pool.reports.sharePrices({
-  from: fromNum,
-  to: toNum,
+  from: Date.UTC(2024, 0, 1),
+  to: Date.UTC(2024, 0, 31),
   groupBy: 'day',
 })
 ```
@@ -203,6 +200,15 @@ const updates = await shareClass.sharePriceUpdates({
   to: new Date('2026-01-31T00:00:00Z'),
 })
 // [{ price: Price, committedAt: Date, computedAt: Date | null }, ...]
+```
+
+To read the daily balance of one holding escrow, newest first, take the asset id and escrow address of an entry of `shareClass.balances()`:
+
+```typescript
+// A query: await it, or subscribe to it for updates. `limit` (1 to 1000, default 1000) counts snapshots, and a day
+// the escrow was empty has none.
+const snapshots = await shareClass.holdingSnapshots(balance.assetId, balance.escrowAddress, { limit: 365 })
+// [{ timestamp: Date, amount: Balance }, ...]
 ```
 
 ### Developer Guide
@@ -310,13 +316,11 @@ curl -X DELETE http://localhost:8544
 
 Detailed user & developer documentation is maintained in the [documentation repository](https://github.com/centrifuge/documentation/tree/main/docs/developer/centrifuge-sdk).
 
-#### PR Naming Convention & Versioning
+#### Pull Requests & Releases
 
-PR titles & commits should follow Conventional Commits style.
+PR titles and commits follow Conventional Commits. A change to the published package carries a changeset that names its semver bump (major, minor or patch) and its changelog entry. There are no release labels.
 
-Use semantic versioning: tags/releases should be one of major, minor, patch.
-
-If no release is needed, label as no-release.
+Releases are cut in [centrifuge/sdk](https://github.com/centrifuge/sdk). When a raised version reaches its `main`, CI stages that version on npm with provenance, and it becomes installable once an npm maintainer approves it with 2FA. That repository's [.github/DOCS.md](https://github.com/centrifuge/sdk/blob/main/.github/DOCS.md) describes the process.
 
 ### License
 

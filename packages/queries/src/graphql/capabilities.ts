@@ -141,6 +141,12 @@ export const PUBLIC_API_CAPABILITIES = {
     support: "ported",
     reason: "`condition: { poolId }`",
   },
+  poolManagersByAddress: {
+    support: "ported",
+    reason:
+      "`poolManagers(condition: { address })`, lowercased; the primary key " +
+      "leads with `address`",
+  },
   merkleProofManagers: {
     support: "ported",
     reason: "`condition: { poolId, centrifugeId }`",
@@ -220,6 +226,16 @@ export const PUBLIC_API_CAPABILITIES = {
       "become `holdings` and `assets` reads joined client-side",
     missing: ["relations"],
     blockedBy: ["holding { createdAt }", "asset { … blockchain { … } }"],
+  },
+  holdingEscrowDailySnapshots: {
+    support: "ported",
+    reason:
+      "`holdingEscrow(tokenId, assetId, escrowAddress) { asset { decimals } " +
+      "snapshots(first, orderBy: PRIMARY_KEY_DESC) }`: " +
+      "`holding_escrow_snapshot` filters on `tokenId` alone, so the escrow is " +
+      "reached through its primary-key accessor, and the snapshot primary key " +
+      "continues with `timestamp`, so the relation comes back newest first; " +
+      "the asset's decimals come through the escrow's `asset` relation",
   },
   investOrderState: {
     support: "ported-with-client-join",
@@ -330,11 +346,41 @@ export const PUBLIC_API_CAPABILITIES = {
       "stops at the dimension cap. Ordered by primary key; the reader orders " +
       "one chain's rows by block and log index",
   },
+  poolSummaries: {
+    support: "ported",
+    reason:
+      "`pools(condition: { isStub: false })` with the `currencyAsset` and " +
+      "`tokens` relations, and per token `tokenInstances`, `vaults` and the " +
+      "four epoch order collections. `pendingInvestOrders`, " +
+      "`pendingRedeemOrders` and `holdingEscrows` (with its `escrow`, " +
+      "`holding` and `asset` relations) have no token relation, so they are " +
+      "read whole in the same document and grouped by `tokenId`. Every " +
+      "connection is ordered by primary key; one past the page size is read " +
+      "whole again by cursor (pools with their share classes, a share class's " +
+      "connection through its token), at most four reads at a time. No index " +
+      "lets the order tables narrow to open orders. A pool with more share " +
+      "classes than the cap is refused",
+  },
+  tokenTransactions: {
+    support: "ported",
+    reason:
+      "`filter: { poolId, tokenId, type: { in } }` plus `orderBy: " +
+      "[CREATED_AT_DESC, PRIMARY_KEY_DESC]`, paged by `first`/`offset`: all three are " +
+      "index-backed leading columns. The token and the currency asset are " +
+      "the row's own relations, so a page is one request",
+  },
   hubPolicies: {
     support: "ported",
     reason:
       "`hubPolicies(filter: { poolId })`, paged by cursor until `hasNextPage` " +
       "is false, ordered by primary key like `poolAuthorizationEvents`",
+  },
+  onchainPmExecutions: {
+    support: "ported",
+    reason:
+      "`onchainPmExecutions(filter: { poolId })`, `orderBy: [CREATED_AT_DESC, " +
+      "PRIMARY_KEY_DESC]`, paged by cursor. `kind` is not filterable, so the " +
+      "adapter keeps the `SCRIPT` rows until `limit` of them are collected",
   },
   shareManagerCalls: {
     support: "ported",
@@ -406,7 +452,9 @@ export const PUBLIC_API_CAPABILITIES = {
   sharePricesReport: {
     support: "ported",
     reason:
-      "`filter: { tokenId: { in } } }` plus `orderBy: [TIMESTAMP_DESC]` — " +
+      "`filter: { tokenId: { in }, timestamp: { greaterThanOrEqualTo, " +
+      "lessThanOrEqualTo } }` plus `orderBy: [TIMESTAMP_DESC, " +
+      "PRIMARY_KEY_ASC]`, one page at `offset` — " +
       "`tokenId` already leads `token_instance_snapshot`'s primary key, and " +
       "`timestamp` is now index-backed by " +
       "`token_instance_snapshot_timestamp_idx` (backend#613). api-v3's " +

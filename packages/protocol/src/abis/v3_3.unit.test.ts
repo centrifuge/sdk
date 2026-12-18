@@ -185,10 +185,11 @@ describe("v3.3 address set", () => {
     expect(DEPLOYMENTS_V3_3.testnet[9]!.chainId).toBe(998);
   });
 
-  it("derives the schema from the layer: adapters and the hub policy factory are optional, everything else required", () => {
+  it("derives the schema from the layer: adapters, the gas service and the hub policy factory are optional, everything else required", () => {
     expect(CONTRACT_SCHEMA_V3_3.optional).toEqual([
       "axelarAdapter",
       "chainlinkAdapter",
+      "gasService",
       "hyperlaneAdapter",
       "layerZeroAdapter",
       "stdHubPolicyFactory",
@@ -197,6 +198,7 @@ describe("v3.3 address set", () => {
     expect(CONTRACT_SCHEMA_V3_3.required).toContain("spokeRegistry");
     expect(CONTRACT_SCHEMA_V3_3.required).toContain("shareTokenRegistrar");
     expect(CONTRACT_SCHEMA_V3_3.required).not.toContain("balanceSheet");
+    expect(CONTRACT_SCHEMA_V3_3.required).not.toContain("gasService");
   });
 
   it.each([1, 2, 3, 9])(
@@ -236,5 +238,47 @@ describe("v3.3 address set", () => {
     expect(sepolia.contracts.hub).not.toBe(
       registry.getDeployment("testnet", PROTOCOL_VERSION_V3_2, 1).contracts.hub,
     );
+  });
+});
+
+describe("the surface the run-time GasService read relies on", () => {
+  const surface = (abi: readonly unknown[], name: string) =>
+    (abi as { type: string; name?: string }[]).filter(
+      (item) => item.type === "function" && item.name === name,
+    );
+  const shape = (abi: readonly unknown[], name: string) =>
+    surface(abi, name).map((item) => {
+      const fn = item as unknown as {
+        inputs: { type: string }[];
+        outputs: { type: string }[];
+        stateMutability: string;
+      };
+      return {
+        inputs: fn.inputs.map(({ type }) => type),
+        outputs: fn.outputs.map(({ type }) => type),
+        stateMutability: fn.stateMutability,
+      };
+    });
+
+  it("reads Gateway.messageGas() as a view returning one address", () => {
+    expect(shape(ABIS_V3_3.Gateway, "messageGas")).toEqual([
+      { inputs: [], outputs: ["address"], stateMutability: "view" },
+    ]);
+  });
+
+  it("reads GasService.messageOverallGasLimit(uint16,bytes) as a view returning uint128", () => {
+    expect(shape(ABIS_V3_3.GasService, "messageOverallGasLimit")).toEqual([
+      {
+        inputs: ["uint16", "bytes"],
+        outputs: ["uint128"],
+        stateMutability: "view",
+      },
+    ]);
+  });
+
+  it("reads GasService.maxBatchGasLimit(uint16) as a view returning uint128", () => {
+    expect(shape(ABIS_V3_3.GasService, "maxBatchGasLimit")).toEqual([
+      { inputs: ["uint16"], outputs: ["uint128"], stateMutability: "view" },
+    ]);
   });
 });

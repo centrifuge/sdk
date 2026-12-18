@@ -127,7 +127,7 @@ function createSubject({
   }
 
   const pool = new Pool(root, poolId.raw)
-  sinon.stub(pool, 'balanceSheetManagers').returns(of(balanceSheetManagers) as any)
+  sinon.stub(pool, 'spokeManagers').returns(of(balanceSheetManagers) as any)
   const poolNetwork = new PoolNetwork(root, pool, rampCentrifugeId)
   return { poolNetwork, client, walletClient, publicClient, transactionStarted, root, routed }
 }
@@ -770,7 +770,7 @@ describe('PoolNetwork on/off-ramp registration with the accounting-token minter 
       })
 
       const pool = new Pool(centrifuge, poolId.raw)
-      sinon.stub(pool, 'balanceSheetManagers').returns(of([]) as any)
+      sinon.stub(pool, 'spokeManagers').returns(of([]) as any)
       return { centrifuge, poolNetwork: new PoolNetwork(centrifuge, pool, rampCentrifugeId), client }
     }
 

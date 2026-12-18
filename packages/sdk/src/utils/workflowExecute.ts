@@ -1,13 +1,14 @@
 import { firstValueFrom, Observable } from 'rxjs'
-import { AbiParameter, encodeAbiParameters, getContract, isAddressEqual } from 'viem'
-import type { Centrifuge } from '../Centrifuge.js'
+import type { ABIS_V3_3 } from '@centrifuge/protocol'
+import { AbiParameter, encodeAbiParameters, getContract, isAddressEqual, zeroAddress, type PublicClient } from 'viem'
+import type { Centrifuge, SdkProtocolContext } from '../Centrifuge.js'
 import type { PoolNetwork } from '../entities/PoolNetwork.js'
 import { generateExecuteProof } from '../entities/OnchainPM.js'
 import type { HexString } from '../types/index.js'
 import type { MarketplaceWorkflow } from '../types/workflow.js'
 import type { MagicVariableKey } from './variables.js'
 import { MessageType, MessageTypeV3_3, messageV3_3 } from '../types/transaction.js'
-import { AssetId, ShareClassId } from './types.js'
+import { AssetId, PoolId, ShareClassId } from './types.js'
 import {
   buildScript,
   fillRuntimeSlots,
@@ -17,9 +18,9 @@ import {
 } from './weiroll.js'
 import { computeScriptHash } from './scriptHash.js'
 import { buildWorkflowDefinitionFromCatalog } from './catalog.js'
-import { isV3_3 } from './protocolVersion.js'
+import { isV3_3, requireContract } from './protocolVersion.js'
 import { toAccountingTokenId } from './accountingToken.js'
-import { spokeAssets } from './spokeAssets.js'
+import { isContractRevert, spokeAssets } from './spokeAssets.js'
 
 /** A whitelisted policy entry on one chain: catalog workflow + its add-time pinned values. */
 export type PolicyEntryInput = {
@@ -68,6 +69,12 @@ const REQUEST_MESSAGE_FUNCTION_NAMES = new Set([
   'executeLockedDepositRequest',
   'lockDepositRequest',
   'unlockDepositRequest',
+])
+const VAULT_REQUEST_FUNCTION_NAMES = new Set([
+  'requestDeposit',
+  'requestRedeem',
+  'cancelDepositRequest',
+  'cancelRedeemRequest',
 ])
 const REQUEST_CALLBACK_MESSAGE_FUNCTION_NAMES = new Set([
   'approveDeposits',
@@ -650,6 +657,76 @@ export async function buildWorkflowScriptBase(options: {
 }
 
 /**
+ * The pool of a vault that the pool's protocol version registers on this chain, or `undefined` for any other
+ * address: only such a vault sends its request through the Gateway the multicall batches.
+ */
+async function registeredVaultPool(
+  client: PublicClient,
+  ctx: SdkProtocolContext,
+  vault: HexString
+): Promise<PoolId | undefined> {
+  if (isV3_3(ctx)) {
+    const details = await client.readContract({
+      address: requireContract(ctx, 'spokeRegistry'),
+      abi: (ctx.contractAbis as unknown as typeof ABIS_V3_3).SpokeRegistry,
+      functionName: 'vaultDetails',
+      args: [vault],
+    })
+    return details.asset === zeroAddress ? undefined : new PoolId(details.poolId)
+  }
+  try {
+    await client.readContract({
+      address: requireContract(ctx, 'vaultRegistry'),
+      abi: ctx.contractAbis.VaultRegistry,
+      functionName: 'vaultDetails',
+      args: [vault],
+    })
+  } catch (error) {
+    if (isContractRevert(error)) return undefined
+    throw error
+  }
+  return new PoolId(
+    await client.readContract({ address: vault, abi: ctx.contractAbis.AsyncVault, functionName: 'poolId' })
+  )
+}
+
+/**
+ * The Request messages a workflow's non-payable vault requests send. Outside a batch the vault's pool pays them from
+ * its subsidy; inside `OnchainPM.multicall` the Gateway takes them from the multicall's value.
+ */
+async function estimateBatchedVaultRequestFees(options: {
+  centrifuge: Centrifuge
+  network: PoolNetwork
+  workflow: MarketplaceWorkflow
+}): Promise<bigint> {
+  const { centrifuge, network, workflow } = options
+  const vaults = workflow.actions.flatMap((action) => {
+    if (action.valueNonZero || !VAULT_REQUEST_FUNCTION_NAMES.has(getSelectorFunctionName(action.selector))) return []
+    const vault = resolveCatalogAddressValue(workflow, action.target)
+    return vault ? [vault] : []
+  })
+  if (vaults.length === 0) return 0n
+
+  const [client, ctx] = await Promise.all([
+    firstValueFrom(centrifuge.getClient(network.centrifugeId)),
+    firstValueFrom(centrifuge.protocolContext({ poolId: network.pool.id, centrifugeId: network.centrifugeId })),
+  ])
+  const fees = await Promise.all(
+    vaults.map(async (vault) => {
+      const poolId = await registeredVaultPool(client, ctx, vault)
+      if (!poolId) return 0n
+      return firstValueFrom(
+        (centrifuge as EstimateCapableCentrifuge)._estimate(network.centrifugeId, poolId.centrifugeId, {
+          type: MessageType.Request,
+          poolId,
+        })
+      )
+    })
+  )
+  return fees.reduce((sum, fee) => sum + fee, 0n)
+}
+
+/**
  * Builds the full `OnchainPM.execute` argument set (commands/state/stateBitmap/proof)
  * plus the native `value` for a single added workflow. This is the same pipeline the
  * execute view runs for one workflow — extracted so several workflows can be built and
@@ -672,6 +749,12 @@ export async function buildWorkflowExecuteParams(options: {
   poolEscrowAddress?: HexString
   /** Already-encoded runtime values keyed by slot key. Account workflows have none. */
   runtimeValues?: Record<string, HexString>
+  /**
+   * The call runs inside `OnchainPM.multicall`. The multicall hands its whole value to the Gateway, which
+   * pays the batch, so each payable action carries 0 and `value` is the total to send with the multicall:
+   * the payable actions' fees and those of the vault requests, which the batch pays too.
+   */
+  batched?: boolean
 }): Promise<{
   commands: HexString[]
   state: HexString[]
@@ -705,7 +788,10 @@ export async function buildWorkflowExecuteParams(options: {
     workflow: preparedWorkflow,
     workflowDef,
   })
-  const state = fillRuntimeSlots(baseState, workflowDef, { ...runtimeValues, ...estimatedValueRuntimeValues })
+  const payableValues = options.batched
+    ? Object.fromEntries(Object.keys(estimatedValueRuntimeValues).map((key) => [key, encodeUint(0n)]))
+    : estimatedValueRuntimeValues
+  const state = fillRuntimeSlots(baseState, workflowDef, { ...runtimeValues, ...payableValues })
   const currentScriptHash = computeScriptHash(commands, baseState, stateBitmap, [])
   const allGroupScriptHashes = await computeWorkflowGroupScriptHashes({
     centrifuge,
@@ -717,7 +803,11 @@ export async function buildWorkflowExecuteParams(options: {
   })
   const proof = await generateExecuteProof(currentScriptHash, allGroupScriptHashes)
 
-  return { commands, state, stateBitmap, callbacks: [], proof, value: totalValue }
+  const value = options.batched
+    ? totalValue + (await estimateBatchedVaultRequestFees({ centrifuge, network, workflow: preparedWorkflow }))
+    : totalValue
+
+  return { commands, state, stateBitmap, callbacks: [], proof, value }
 }
 
 export async function computeWorkflowScriptHash(options: {

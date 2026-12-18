@@ -27,16 +27,19 @@ import {
   builders,
   encodeBaseTransferHookPayload,
   encodeBatchRequestManagerPayload,
+  encodeBridgeCircuitBreakerPayload,
   encodeShareTokenRegistrarPayload,
   encodeSyncManagerPayload,
   PROTOCOL_VERSION_V3_3,
   STANDARD_ABIS,
   UnsupportedForProtocolVersionError,
   type BatchRequestManagerPayload,
+  type BridgeCircuitBreakerPayload,
 } from '@centrifuge/protocol'
 import type {
   EpochInvestOrderRow,
   EpochRedeemOrderRow,
+  HoldingEscrowDailySnapshots,
   HoldingEscrowRow,
   HubTokenSnapshotPriceRow,
   InvestOrderRow,
@@ -47,6 +50,7 @@ import type {
   ShareManagerCallRow,
   TokenInstancePositionRow,
   TokenInstanceRow,
+  TokenTransactionsPage,
   VaultRow,
   WhitelistedInvestorRow,
   WhitelistedInvestorsPage,
@@ -89,10 +93,14 @@ import {
   bridgeAuthorizationKey,
   bridgeLimitRefusal,
   circuitBreakerKey,
+  bridgeTransferKey,
+  bridgeTransferPayload,
   circuitBreakerLimit,
   type BridgeLimit,
+  type BridgeTransfer,
 } from '../utils/bridgeLimit.js'
 import {
+  BridgeHookMismatchError,
   BridgeLimitError,
   BridgeNotEnabledError,
   InvalidBridgeChainError,
@@ -102,9 +110,12 @@ import {
 import { BalanceSheet } from './BalanceSheet.js'
 import { Entity } from './Entity.js'
 import type { Pool } from './Pool.js'
+import { isNoAnswer } from '../utils/adapters.js'
 import { assetDecimalsByAssetId } from '../utils/assetDecimals.js'
+import { HOLDING_SNAPSHOTS_POLL_INTERVAL, holdingSnapshotsLimit, toHoldingSnapshots } from './holdingSnapshots.js'
 import { notifyAssetPriceCall, PoolNetwork, VaultManagerTrustedCall } from './PoolNetwork.js'
 import { SHARE_PRICE_UPDATES_POLL_INTERVAL, sharePriceUpdatesBound, toSharePriceUpdates } from './sharePriceUpdates.js'
+import { toTokenTransactions, type TokenTransactions, type TokenTransactionType } from './tokenTransactions.js'
 import { Vault } from './Vault.js'
 
 const GAS_LIMIT = 30_000_000n
@@ -419,6 +430,14 @@ export interface SharePriceUpdate {
   committedAt: Date
   /** When the manager said the price was computed; null when the indexer holds none. */
   computedAt: Date | null
+}
+
+/** One daily balance snapshot of a holding escrow. */
+export interface HoldingSnapshot {
+  /** The UTC day boundary the snapshot was taken at. */
+  timestamp: Date
+  /** The asset amount the escrow held then, in the asset's decimals. */
+  amount: Balance
 }
 
 /**
@@ -838,6 +857,29 @@ export class ShareClass extends Entity {
   }
 
   /**
+   * Query a page of the share class's token transactions across every holder, newest first: transfers, mints, burns
+   * and the order events. See {@link TokenTransaction} for how a transfer, a mint and a burn are recorded.
+   * @param options.types Only rows of these types; every type when left out.
+   * @param options.limit Rows per page, at most 1000 (default: 50).
+   * @param options.offset Rows to skip (default: 0).
+   * @returns A query: await it for the page or subscribe to it for updates.
+   */
+  transactions(
+    options: { types?: TokenTransactionType[]; limit?: number; offset?: number } = {}
+  ): Query<TokenTransactions> {
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    const types = options.types?.length ? [...new Set(options.types)].sort() : undefined
+    return this._query(['transactions', types?.join(','), limit, offset], () =>
+      this._root._queryData<TokenTransactionsPage, TokenTransactions>(
+        'tokenTransactions',
+        { poolId: this.pool.id.toString(), tokenId: this.id.raw, limit, offset, ...(types ? { types } : {}) },
+        (page) => toTokenTransactions(page, offset)
+      )
+    )
+  }
+
+  /**
    * Query the vaults of the share class.
    * @param centrifugeId The optional centrifuge ID to query the vaults on.
    * @param includeUnlinked Whether to include unlinked vaults.
@@ -982,6 +1024,38 @@ export class ShareClass extends Entity {
           })
         )
       )
+    )
+  }
+
+  /**
+   * The daily balance snapshots of one holding escrow, newest first, read from the indexer: the asset amount the escrow
+   * held at each UTC day boundary, in the asset's decimals as the indexer knows them, the same decimals as the escrow's
+   * entry in {@link balances}. The indexer writes a snapshot only for a day the escrow held a non-zero amount, so a day
+   * it was empty has no entry and `limit` counts snapshots, not calendar days. A pool migrated to v3.3 can hold an asset
+   * in its legacy escrow as well; each escrow has its own snapshots, as each has its own entry in {@link balances}.
+   * @param assetId The asset of the holding.
+   * @param escrowAddress The escrow, in any letter case; the indexer is asked for it lowercase.
+   * @param options `limit`, the number of most recent snapshots, an integer from 1 to 1000; 1000 when omitted.
+   * @returns A query: await it for the snapshots or subscribe to it for updates. Empty when the indexer knows no
+   * snapshot of the escrow, or has no row for its asset, which leaves the escrow out of {@link balances} too.
+   * @throws {RangeError} Synchronously, when `limit` is not an integer from 1 to 1000.
+   */
+  holdingSnapshots(
+    assetId: AssetId,
+    escrowAddress: HexString,
+    options: { limit?: number } = {}
+  ): Query<HoldingSnapshot[]> {
+    const limit = holdingSnapshotsLimit(options.limit)
+    const escrow = escrowAddress.toLowerCase()
+    return this._query(['holdingSnapshots', assetId.toString(), escrow, limit], () =>
+      this._root
+        ._queryData<HoldingEscrowDailySnapshots | null>(
+          'holdingEscrowDailySnapshots',
+          { tokenId: this.id.raw, assetId: assetId.toString(), escrowAddress: escrow, limit },
+          undefined,
+          HOLDING_SNAPSHOTS_POLL_INTERVAL
+        )
+        .pipe(map((result) => toHoldingSnapshots(result, escrow)))
     )
   }
 
@@ -3055,6 +3129,109 @@ export class ShareClass extends Entity {
   }
 
   /**
+   * Update a member of the share class by calling the token's hook directly, signed by a hook manager of the token
+   * (granted with {@link ShareClass.updateHookManager}) or a ward of the hook. Sent on `centrifugeId`, with no hub
+   * message and no hub policy, so it also works while cross-chain messaging to that network is disabled. Never routed
+   * to the backend.
+   * @param address Address of the investor
+   * @param validUntil Time in seconds from Unix epoch until the investor is valid; not before now
+   * @param centrifugeId Centrifuge ID of the network whose share token's hook is called
+   */
+  updateMemberAsHookManager(address: HexString, validUntil: number, centrifugeId: CentrifugeId) {
+    return this.#callHookAsManager('Update member', centrifugeId, { functionName: 'updateMember', address, validUntil })
+  }
+
+  /**
+   * Freeze a member of the share class by calling the token's hook directly, as
+   * {@link ShareClass.updateMemberAsHookManager} does.
+   * @param address Address to freeze
+   * @param centrifugeId Centrifuge ID of the network whose share token's hook is called
+   */
+  freezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId) {
+    return this.#callHookAsManager('Freeze member', centrifugeId, { functionName: 'freeze', address })
+  }
+
+  /**
+   * Unfreeze a member of the share class by calling the token's hook directly, as
+   * {@link ShareClass.updateMemberAsHookManager} does.
+   * @param address Address to unfreeze
+   * @param centrifugeId Centrifuge ID of the network whose share token's hook is called
+   */
+  unfreezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId) {
+    return this.#callHookAsManager('Unfreeze member', centrifugeId, { functionName: 'unfreeze', address })
+  }
+
+  #callHookAsManager(
+    title: string,
+    centrifugeId: CentrifugeId,
+    call:
+      | { functionName: 'updateMember'; address: HexString; validUntil: number }
+      | { functionName: 'freeze' | 'unfreeze'; address: HexString }
+  ) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      // The hook reverts InvalidValidUntil for a past instant.
+      if (call.functionName === 'updateMember' && call.validUntil < Math.floor(Date.now() / 1000)) {
+        throw new Error(`${title}: validUntil ${call.validUntil} is before now`)
+      }
+
+      const spokeCtx = await self._root.protocolContext({ poolId: self.pool.id, centrifugeId })
+      const client = ctx.publicClient
+      const registry = spokeReadTarget(spokeCtx)
+      // v3.2's Spoke reverts for a share class it does not know; v3.3's SpokeRegistry answers zero.
+      const token = await client
+        .readContract({
+          address: registry.address,
+          abi: registry.abi,
+          functionName: 'shareToken',
+          args: [self.pool.id.raw, self.id.raw],
+        })
+        .catch((error: unknown) => {
+          if (error instanceof BaseError && error.walk(isNoAnswer) !== null) return zeroAddress
+          throw error
+        })
+      if (token.toLowerCase() === zeroAddress) {
+        throw new Error(`${title}: share class ${self.id} has no share token on centrifuge network ${centrifugeId}`)
+      }
+      const hook = await client.readContract({ address: token, abi: STANDARD_ABIS.Currency, functionName: 'hook' })
+      if (hook.toLowerCase() === zeroAddress) {
+        throw new Error(`${title}: share class ${self.id} has no hook on centrifuge network ${centrifugeId}`)
+      }
+
+      const abi = spokeCtx.contractAbis.RestrictionManager
+      const signer = ctx.signingAddress
+      const [isManager, ward] = await Promise.all([
+        client
+          .readContract({ address: hook, abi, functionName: 'manager', args: [token, signer] })
+          // A hook without hook managers (no `manager` view) has only its wards.
+          .catch((error: unknown) => {
+            if (error instanceof BaseError && error.walk(isNoAnswer) !== null) return false
+            throw error
+          }),
+        client.readContract({ address: hook, abi, functionName: 'wards', args: [signer] }),
+      ])
+      if (!isManager && ward !== 1n) {
+        throw new Error(
+          `${title}: ${signer} is neither a hook manager of share token ${token} nor a ward of its hook ${hook} on ` +
+            `centrifuge network ${centrifugeId}`
+        )
+      }
+
+      yield* wrapTransaction(title, ctx, {
+        contract: hook,
+        data:
+          call.functionName === 'updateMember'
+            ? encodeFunctionData({
+                abi,
+                functionName: 'updateMember',
+                args: [token, call.address, BigInt(call.validUntil)],
+              })
+            : encodeFunctionData({ abi, functionName: call.functionName, args: [token, call.address] }),
+      })
+    }, centrifugeId)
+  }
+
+  /**
    * Get the pending and claimable investment/redeem amounts for all investors
    * in a given share class (per vault/chain)
    */
@@ -3749,9 +3926,24 @@ export class ShareClass extends Entity {
         contract: hubCtx.hub,
         policy: { poolId: self.pool.id },
         data: update.data,
-        messages: { [centrifugeId]: [update.message] },
+        messages: update.message ? { [centrifugeId]: [update.message] } : {},
       })
     }, this.pool.centrifugeId)
+  }
+
+  /**
+   * The message a v3.3 `Hub.managerCall` to `centrifugeId` sends: none to the hub chain, where the dispatcher calls the
+   * Envoy in the same transaction.
+   */
+  #managerCallMessage(centrifugeId: CentrifugeId): MessageTypeWithSubType | null {
+    return centrifugeId === this.pool.centrifugeId
+      ? null
+      : messageV3_3(MessageTypeV3_3.ManagerCallFromHub, this.pool.id)
+  }
+
+  #managerCallMessages(centrifugeId: CentrifugeId): Record<CentrifugeId, MessageTypeWithSubType[]> {
+    const message = this.#managerCallMessage(centrifugeId)
+    return message ? { [centrifugeId]: [message] } : {}
   }
 
   /** The SyncManager valuation update: `updateContract` on v3.2, `managerCall` on v3.3. */
@@ -3761,7 +3953,7 @@ export class ShareClass extends Entity {
     centrifugeId: CentrifugeId,
     valuation: HexString,
     refund: HexString
-  ): { data: HexString; message: MessageTypeWithSubType } {
+  ): { data: HexString; message: MessageTypeWithSubType | null } {
     if (isV3_3(hubCtx)) {
       return {
         data: encodeHubManagerCall(hubCtx, {
@@ -3771,7 +3963,7 @@ export class ShareClass extends Entity {
           label: 'SyncManager.Valuation',
           refund,
         }),
-        message: messageV3_3(MessageTypeV3_3.ManagerCallFromHub, this.pool.id),
+        message: this.#managerCallMessage(centrifugeId),
       }
     }
     return {
@@ -3803,7 +3995,7 @@ export class ShareClass extends Entity {
     centrifugeId: CentrifugeId,
     hook: HexString,
     refund: HexString
-  ): Promise<{ data: HexString; message: MessageTypeWithSubType }> {
+  ): Promise<{ data: HexString; message: MessageTypeWithSubType | null }> {
     if (isV3_3(hubCtx)) {
       const client = await firstValueFrom(this._root.getClient(centrifugeId))
       const [, registrar] = await client.readContract({
@@ -3820,7 +4012,7 @@ export class ShareClass extends Entity {
           label: 'ShareTokenRegistrar.SetHook',
           refund,
         }),
-        message: messageV3_3(MessageTypeV3_3.ManagerCallFromHub, this.pool.id),
+        message: this.#managerCallMessage(centrifugeId),
       }
     }
     return {
@@ -3853,7 +4045,7 @@ export class ShareClass extends Entity {
         contract: hubCtx.hub,
         policy: { poolId: self.pool.id },
         data: update.data,
-        messages: { [centrifugeId]: [update.message] },
+        messages: update.message ? { [centrifugeId]: [update.message] } : {},
       })
     }, this.pool.centrifugeId)
   }
@@ -3885,13 +4077,13 @@ export class ShareClass extends Entity {
       if (hook) {
         const update = await self.#hookUpdate(hubCtx, spokeAddresses, centrifugeId, hook, ctx.signingAddress)
         calls.push(update.data)
-        messages.push(update.message)
+        if (update.message) messages.push(update.message)
       }
 
       if (valuation) {
         const update = self.#valuationUpdate(hubCtx, spokeAddresses, centrifugeId, valuation, ctx.signingAddress)
         calls.push(update.data)
-        messages.push(update.message)
+        if (update.message) messages.push(update.message)
       }
 
       const title = hook && valuation ? 'Update hook and valuation' : hook ? 'Update hook' : 'Update valuation'
@@ -3900,7 +4092,7 @@ export class ShareClass extends Entity {
         contract: hub,
         policy: { poolId: self.pool.id },
         data: calls,
-        messages: { [centrifugeId]: messages },
+        messages: messages.length > 0 ? { [centrifugeId]: messages } : {},
       })
     }, this.pool.centrifugeId)
   }
@@ -3959,7 +4151,7 @@ export class ShareClass extends Entity {
           label: 'BaseTransferHook.UpdateHookManager',
           refund: ctx.signingAddress,
         }),
-        messages: { [centrifugeId]: [messageV3_3(MessageTypeV3_3.ManagerCallFromHub, self.pool.id)] },
+        messages: self.#managerCallMessages(centrifugeId),
       })
     }, this.pool.centrifugeId)
   }
@@ -4564,6 +4756,203 @@ export class ShareClass extends Entity {
         limit,
       }
     )
+  }
+
+  /**
+   * Set the bridge limit of this share class for transfers leaving one origin chain, on the hub's
+   * `BridgeCircuitBreaker` (see {@link bridgeLimit}). `max` caps both a single transfer and the total of a window;
+   * a `max` of 0 lets only a transfer authorized with {@link authorizeBridgeTransfer} through. Sent as a v3.3
+   * `Hub.managerCall` to the breaker on the hub chain, which the hub policy can delay, so the result can be
+   * `OutOfPolicy` (see `docs/sdk/hub-policies.md`). Refused before signing on a v3.2 pool.
+   * @param originCentrifugeId - The chain the limited transfers leave from
+   * @param max - Shares per window, in the share token's decimals (the pool's)
+   * @param windowSeconds - The window's length in seconds. 0 opens a new window every second, so `max` caps what one
+   * block's transfers carry together, with no total over time
+   */
+  setBridgeLimit(originCentrifugeId: CentrifugeId, max: Balance, windowSeconds: number) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      yield* self.#sendToBridgeCircuitBreaker(ctx, {
+        method: 'setBridgeLimit',
+        title: 'Set bridge limit',
+        label: 'BridgeCircuitBreaker.SetRateLimit',
+        amounts: [max],
+        payload: {
+          kind: 'setRateLimit',
+          scId: self.id.raw,
+          centrifugeId: String(originCentrifugeId),
+          max: max.toBigInt().toString(),
+          windowSeconds: String(windowSeconds),
+        },
+      })
+    }, this.pool.centrifugeId)
+  }
+
+  /**
+   * Pause or resume bridging of this share class from every chain, on the hub's `BridgeCircuitBreaker`. A pause
+   * also stops transfers authorized with {@link authorizeBridgeTransfer}. Sent as a v3.3 `Hub.managerCall` on the hub
+   * chain; the result can be `OutOfPolicy`. Refused before signing on a v3.2 pool.
+   * @param paused - `false` resumes bridging
+   */
+  setBridgePaused(paused: boolean) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      yield* self.#sendToBridgeCircuitBreaker(ctx, {
+        method: 'setBridgePaused',
+        title: paused ? 'Pause bridging' : 'Resume bridging',
+        label: 'BridgeCircuitBreaker.SetPaused',
+        amounts: [],
+        payload: { kind: 'setPaused', scId: self.id.raw, isPaused: paused },
+      })
+    }, this.pool.centrifugeId)
+  }
+
+  /**
+   * Authorize one transfer past every bridge limit of the hub's `BridgeCircuitBreaker`, but not past a pause. The
+   * authorization matches only the exact transfer: same origin and target chain, sender, receiver and amount, with
+   * `sender` the transfer's owner as the Spoke forwards it (the signer of `crosschainTransferShares`). Each call
+   * adds one use; a matching transfer spends one. Sent as a v3.3 `Hub.managerCall` on the hub chain; the result can
+   * be `OutOfPolicy`. Refused before signing on a v3.2 pool, and for a zero amount or a target equal to the origin.
+   */
+  authorizeBridgeTransfer(transfer: BridgeTransfer) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      yield* self.#sendToBridgeCircuitBreaker(ctx, {
+        method: 'authorizeBridgeTransfer',
+        title: 'Authorize bridge transfer',
+        label: 'BridgeCircuitBreaker.AuthorizeTransfer',
+        amounts: [transfer.amount],
+        payload: self.#bridgeTransferPayload('authorizeTransfer', transfer),
+      })
+    }, this.pool.centrifugeId)
+  }
+
+  /**
+   * Remove every unused authorization of one exact transfer (see {@link authorizeBridgeTransfer}) from the hub's
+   * `BridgeCircuitBreaker`. Sent as a v3.3 `Hub.managerCall` on the hub chain; the result can be `OutOfPolicy`.
+   * Refused before signing on a v3.2 pool.
+   */
+  cancelBridgeTransferAuthorizations(transfer: BridgeTransfer) {
+    const self = this
+    return this._transact(async function* (ctx) {
+      yield* self.#sendToBridgeCircuitBreaker(ctx, {
+        method: 'cancelBridgeTransferAuthorizations',
+        title: 'Cancel bridge transfer authorizations',
+        label: 'BridgeCircuitBreaker.CancelTransferAuthorizations',
+        amounts: [transfer.amount],
+        payload: self.#bridgeTransferPayload('cancelTransferAuthorizations', transfer),
+      })
+    }, this.pool.centrifugeId)
+  }
+
+  #bridgeTransferPayload(
+    kind: 'authorizeTransfer' | 'cancelTransferAuthorizations',
+    transfer: BridgeTransfer
+  ): BridgeCircuitBreakerPayload {
+    return bridgeTransferPayload(kind, this.id.raw, transfer)
+  }
+
+  /**
+   * How many unused authorizations the hub's `BridgeCircuitBreaker` holds for this exact transfer (see
+   * {@link authorizeBridgeTransfer}); each lets one matching transfer past the limits, not past a pause. Read on the
+   * hub chain at its latest state, with no cache, so it sees an authorization sent a moment ago. The key is built from
+   * the payload `authorizeBridgeTransfer` sends. Throws `UnsupportedForProtocolVersionError` on a v3.2 pool,
+   * {@link BridgeHookMismatchError} when the pool bridges through another hook than the address book's breaker, and
+   * for an amount in other decimals than the pool's, a zero amount, a target equal to the origin or an invalid address.
+   */
+  bridgeTransferAuthorizations(transfer: BridgeTransfer): Query<number> {
+    return this._query(null, () => defer(() => this._readBridgeTransferAuthorizations(transfer)))
+  }
+
+  /** @internal A fresh read of {@link bridgeTransferAuthorizations}. */
+  async _readBridgeTransferAuthorizations(transfer: BridgeTransfer): Promise<number> {
+    const method = 'bridgeTransferAuthorizations'
+    const { breaker, client } = await this.#bridgeCircuitBreaker(method)
+    await this.#assertPoolDecimals(method, [transfer.amount])
+    const payload = encodeBridgeCircuitBreakerPayload(
+      this.#bridgeTransferPayload('authorizeTransfer', transfer),
+      `ShareClass.${method}`
+    )
+    const count = await client.readContract({
+      address: breaker,
+      abi: ABIS_V3_3.BridgeCircuitBreaker,
+      functionName: 'authorizations',
+      args: [bridgeTransferKey(this.pool.id.raw, payload)],
+    })
+    return Number(count)
+  }
+
+  /**
+   * The hub context, client and `BridgeCircuitBreaker` of the pool, for a v3.3 pool whose bridging hook is the
+   * address book's breaker or not set yet (the breaker's settings apply once it is installed). A pool that bridges
+   * through another hook is refused: a write to the book's breaker would change nothing its transfers meet.
+   */
+  async #bridgeCircuitBreaker(method: string) {
+    const [hubCtx, client] = await Promise.all([
+      this._root.protocolContext(this.pool.id),
+      this._root.getClient(this.pool.centrifugeId),
+    ])
+    if (!isV3_3(hubCtx)) {
+      throw new UnsupportedForProtocolVersionError(
+        `ShareClass.${method}`,
+        hubCtx.protocolVersion,
+        'the BridgeCircuitBreaker exists on protocol version 3.3 only'
+      )
+    }
+    const breaker = requireContract(hubCtx, 'bridgeCircuitBreaker')
+    const hook = await client.readContract({
+      address: hubCtx.hubRegistry,
+      abi: ABIS_V3_3.HubRegistry,
+      functionName: 'bridgingHook',
+      args: [this.pool.id.raw],
+    })
+    if (hook !== zeroAddress && hook.toLowerCase() !== breaker.toLowerCase()) {
+      throw new BridgeHookMismatchError(
+        `ShareClass.${method}: pool ${this.pool.id} bridges through hook ${hook}, not the BridgeCircuitBreaker ` +
+          `${breaker} the address book names, so the breaker's settings would not apply to its transfers.`,
+        {
+          poolId: this.pool.id.toString(),
+          hook: hook.toLowerCase() as HexString,
+          bridgeCircuitBreaker: breaker.toLowerCase() as HexString,
+        }
+      )
+    }
+    return { hubCtx, client, breaker }
+  }
+
+  /** Share amounts are in the share token's decimals, which are the pool's. */
+  async #assertPoolDecimals(method: string, amounts: Balance[]) {
+    if (amounts.length === 0) return
+    const decimals = await this.pool.decimals()
+    if (amounts.some((amount) => amount.decimals !== decimals)) {
+      throw new Error(`ShareClass.${method}: the share amount must have the pool's ${decimals} decimals`)
+    }
+  }
+
+  /**
+   * One `Hub.managerCall` to the hub chain's `BridgeCircuitBreaker`, from the pool's context. The call stays on the hub
+   * chain (the dispatcher hands it to the Envoy, which calls `fromHub`), so it carries no message and no value: the
+   * breaker reverts on any value.
+   */
+  async *#sendToBridgeCircuitBreaker(
+    ctx: TransactionContext,
+    write: { method: string; title: string; label: string; amounts: Balance[]; payload: BridgeCircuitBreakerPayload }
+  ) {
+    const { method, title, label, amounts, payload } = write
+    const { hubCtx, breaker } = await this.#bridgeCircuitBreaker(method)
+    await this.#assertPoolDecimals(method, amounts)
+    const data = encodeHubManagerCall(hubCtx, {
+      centrifugeId: this.pool.centrifugeId,
+      target: breaker,
+      payload: encodeBridgeCircuitBreakerPayload(payload, `ShareClass.${method}`),
+      label,
+      refund: ctx.signingAddress,
+    })
+    yield* wrapTransaction(title, ctx, {
+      contract: hubCtx.hub,
+      policy: { poolId: this.pool.id },
+      data,
+    })
   }
 
   /** @internal */

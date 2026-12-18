@@ -4,9 +4,11 @@ import type { SdkQueryName } from "../core/sdk-catalogue";
 import type {
   AssetDetails,
   BasinLinkedRedeemOrderRow,
+  HoldingEscrowDailySnapshotRow,
   HubPolicyRow,
   HubTokenSnapshotPriceRow,
   InvestOrderRow,
+  OnchainPmExecutionRow,
   OrderAsset,
   OrderToken,
   PoolAuthorizationEventRow,
@@ -316,6 +318,26 @@ async function readAllPages<Node>(
   pageSize: number,
 ): Promise<Node[]> {
   const nodes: Node[] = [];
+  for await (const page of cursorPages<Node>(
+    exec,
+    field,
+    document,
+    variables,
+    pageSize,
+  )) {
+    nodes.push(...page);
+  }
+  return nodes;
+}
+
+/** The pages of {@link readAllPages} one at a time, for a reader that stops early. */
+async function* cursorPages<Node>(
+  exec: GraphqlExecutor,
+  field: string,
+  document: string,
+  variables: Record<string, unknown>,
+  pageSize: number,
+): AsyncGenerator<Node[]> {
   let after: string | null = null;
   for (;;) {
     const data = await exec(document, {
@@ -324,9 +346,9 @@ async function readAllPages<Node>(
       after,
     });
     const page = data[field];
-    nodes.push(...page.nodes);
+    yield page.nodes;
     if (!page.pageInfo.hasNextPage) {
-      return nodes;
+      return;
     }
     if (!page.pageInfo.endCursor || page.pageInfo.endCursor === after) {
       throw new Error(`${field} reports another page but no new cursor`);
@@ -1088,6 +1110,97 @@ async function closedRedeemOrdersOf(
   return joinOrderRefs(exec, rows, tokenId, ctx);
 }
 
+/** The share class connections `poolSummaries` reads, with their arguments and fields. */
+const POOL_SUMMARY_TOKEN_FIELDS = {
+  tokenInstances: { args: "", fields: "centrifugeId totalIssuance" },
+  vaults: {
+    args: ", condition: { isStub: false }",
+    fields: "assetId centrifugeId status",
+  },
+  epochOutstandingInvests: {
+    args: "",
+    fields: "assetId pendingAssetsAmount asset { decimals }",
+  },
+  epochOutstandingRedeems: { args: "", fields: "assetId pendingSharesAmount" },
+  epochInvestOrders: {
+    args: "",
+    fields:
+      "assetId approvedAt issuedAt approvedAssetsAmount asset { decimals }",
+  },
+  epochRedeemOrders: {
+    args: "",
+    fields: "assetId approvedAt revokedAt approvedSharesAmount",
+  },
+} as const;
+
+/** The tables no token relation reaches, read whole and grouped by `tokenId`. */
+const POOL_SUMMARY_GROUPED_FIELDS = {
+  // `pending_invest_order` has no relation to its asset on public-api: its decimals come from the escrow.
+  pendingInvestOrders: "tokenId assetId queuedAssetsAmount",
+  pendingRedeemOrders: "tokenId assetId queuedSharesAmount",
+  holdingEscrows:
+    "tokenId assetId assetPrice escrow { protocolVersion } holding { assetId } asset { decimals }",
+} as const;
+
+type PoolSummaryTokenCollection = keyof typeof POOL_SUMMARY_TOKEN_FIELDS;
+type PoolSummaryGroupedCollection = keyof typeof POOL_SUMMARY_GROUPED_FIELDS;
+
+/** A connection's page as the cursor reads ask for it. */
+type CursorPage = {
+  totalCount: number;
+  nodes: any[];
+  pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
+/**
+ * A connection the document cut at the page size, read whole again by cursor
+ * in primary-key order. A cursor marks a row rather than a position, so a row
+ * written or removed mid-read cannot shift a page into repeating or skipping
+ * another, as an offset would. A connection the document holds whole is
+ * returned as it is.
+ */
+async function readWhole(
+  connection: { totalCount: number; nodes: any[] },
+  page: (first: number, after: string | null) => Promise<CursorPage>,
+  ctx: ResolverContext,
+): Promise<any[]> {
+  if (connection.nodes.length >= connection.totalCount) {
+    return connection.nodes;
+  }
+  const nodes: any[] = [];
+  let after: string | null = null;
+  for (;;) {
+    const next = await page(ctx.dimensionCap, after);
+    nodes.push(...next.nodes);
+    if (!next.pageInfo.hasNextPage) {
+      return nodes;
+    }
+    if (!next.pageInfo.endCursor || next.pageInfo.endCursor === after) {
+      throw new Error(`${ctx.entry} reports another page but no new cursor`);
+    }
+    after = next.pageInfo.endCursor;
+  }
+}
+
+/** Runs `tasks` at most `limit` at a time, so a read on past the cap is not a burst. */
+async function inBatches(
+  tasks: Array<() => Promise<void>>,
+  limit: number,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < tasks.length) {
+      await tasks[next++]!();
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, tasks.length) }, worker),
+  );
+}
+
+/** How many reads past the cap `poolSummaries` runs at once. */
+const POOL_SUMMARY_READ_ON_CONCURRENCY = 4;
+
 /**
  * Resolvers for every entry public-api can serve today. An entry missing from
  * this map is `blocked` in `capabilities.ts`.
@@ -1143,6 +1256,257 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
       protocolVersion: row.protocolVersion ?? null,
       migrationStatus: row.status ?? null,
     }));
+  },
+
+  /**
+   * One document while every table fits the page: the share classes and their
+   * order collections come through the pool's and token's relations, and the
+   * three tables no token relation reaches are read whole and grouped here by
+   * `tokenId`. The order tables are ordered by primary key, so one that holds
+   * more rows than a page is read on from where the document stopped, in pages
+   * of its own; neither the epoch tables nor the pending ones can be narrowed
+   * to open orders on the server, since no index leads with those columns.
+   */
+  poolSummaries: async (exec, p, ctx) => {
+    const page = "first: $first, orderBy: PRIMARY_KEY_ASC";
+    const connection = (fields: string) =>
+      `totalCount pageInfo { hasNextPage endCursor } nodes { ${fields} }`;
+    const tokenCollections = (
+      Object.keys(POOL_SUMMARY_TOKEN_FIELDS) as PoolSummaryTokenCollection[]
+    ).filter((collection) => p.orderTotals || collection === "tokenInstances");
+    const perToken = tokenCollections
+      .map((collection) => {
+        const { args, fields } = POOL_SUMMARY_TOKEN_FIELDS[collection];
+        return `
+                ${collection}(${page}${args}) { ${connection(fields)} }`;
+      })
+      .join("");
+    const grouped = p.orderTotals
+      ? (
+          Object.keys(
+            POOL_SUMMARY_GROUPED_FIELDS,
+          ) as PoolSummaryGroupedCollection[]
+        )
+          .map(
+            (collection) => `
+        ${collection}(${page}) { ${connection(POOL_SUMMARY_GROUPED_FIELDS[collection])} }`,
+          )
+          .join("")
+      : "";
+    const poolsPage = (after: string | null) =>
+      exec(
+        `query ($first: Int!, $after: Cursor) {
+        pools(first: $first, after: $after, orderBy: PRIMARY_KEY_ASC, condition: { isStub: false }) {
+          totalCount
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            id centrifugeId decimals currency
+            currencyAsset { name symbol decimals }
+            tokens(first: $first, condition: { isStub: false }) {
+              totalCount
+              nodes {
+                id name symbol decimals tokenPrice tokenPriceComputedAt${perToken}
+              }
+            }
+          }
+        }${after === null ? grouped : ""}
+      }`,
+        { first: ctx.dimensionCap, after },
+      );
+    const data = await poolsPage(null);
+
+    // Pools past the page come with their share classes, a page at a time.
+    const pools = [...data.pools.nodes];
+    let poolPage = data.pools;
+    while (poolPage.pageInfo.hasNextPage) {
+      const after: string | null = poolPage.pageInfo.endCursor;
+      if (!after) {
+        throw new Error(`${ctx.entry} reports another page but no new cursor`);
+      }
+      poolPage = (await poolsPage(after)).pools;
+      pools.push(...poolPage.nodes);
+    }
+
+    const groups = new Map<PoolSummaryGroupedCollection, Map<string, any[]>>();
+    const readOns: Array<() => Promise<void>> = [];
+    if (p.orderTotals) {
+      for (const collection of Object.keys(
+        POOL_SUMMARY_GROUPED_FIELDS,
+      ) as PoolSummaryGroupedCollection[]) {
+        readOns.push(async () => {
+          const rows = await readWhole(
+            data[collection],
+            async (first, after) =>
+              (
+                await exec(
+                  `query ($first: Int!, $after: Cursor) {
+                    ${collection}(${page}, after: $after) {
+                      ${connection(POOL_SUMMARY_GROUPED_FIELDS[collection])}
+                    }
+                  }`,
+                  { first, after },
+                )
+              )[collection],
+            ctx,
+          );
+          const byToken = new Map<string, any[]>();
+          for (const row of rows) {
+            byToken.set(row.tokenId, [
+              ...(byToken.get(row.tokenId) ?? []),
+              row,
+            ]);
+          }
+          groups.set(collection, byToken);
+        });
+      }
+    }
+    // A share class whose connection is past the page is read whole through
+    // its own token, so one large share class does not fail every pool.
+    for (const pool of pools) {
+      for (const token of pool.tokens.nodes) {
+        for (const collection of tokenCollections) {
+          const held = token[collection];
+          if (held.nodes.length >= held.totalCount) {
+            continue;
+          }
+          const { args, fields } = POOL_SUMMARY_TOKEN_FIELDS[collection];
+          readOns.push(async () => {
+            token[collection] = {
+              totalCount: held.totalCount,
+              nodes: await readWhole(
+                held,
+                async (first, after) =>
+                  (
+                    await exec(
+                      `query ($first: Int!, $after: Cursor, $tokenId: String!) {
+                        token(id: $tokenId) {
+                          ${collection}(${page}, after: $after${args}) { ${connection(fields)} }
+                        }
+                      }`,
+                      { first, after, tokenId: token.id },
+                    )
+                  ).token[collection],
+                ctx,
+              ),
+            };
+          });
+        }
+      }
+    }
+    await inBatches(readOns, POOL_SUMMARY_READ_ON_CONCURRENCY);
+
+    const pendingInvests =
+      groups.get("pendingInvestOrders") ?? new Map<string, any[]>();
+    const pendingRedeems =
+      groups.get("pendingRedeemOrders") ?? new Map<string, any[]>();
+    const escrows = groups.get("holdingEscrows") ?? new Map<string, any[]>();
+    const nodesOf = (token: any, collection: string): any[] =>
+      token[collection].nodes;
+
+    return pools.map((pool: any) => {
+      assertDimensionComplete(pool.tokens, "tokens", ctx);
+      return {
+        id: String(pool.id),
+        centrifugeId: String(pool.centrifugeId),
+        decimals: pool.decimals == null ? null : Number(pool.decimals),
+        currency: pool.currency == null ? null : String(pool.currency),
+        currencyAsset: pool.currencyAsset
+          ? {
+              name: pool.currencyAsset.name ?? null,
+              symbol: pool.currencyAsset.symbol ?? null,
+              decimals:
+                pool.currencyAsset.decimals == null
+                  ? null
+                  : Number(pool.currencyAsset.decimals),
+            }
+          : null,
+        tokens: pool.tokens.nodes.map((token: any) => ({
+          id: token.id,
+          name: token.name ?? null,
+          symbol: token.symbol ?? null,
+          decimals: token.decimals == null ? null : Number(token.decimals),
+          tokenPrice: nullableString(token.tokenPrice),
+          tokenPriceComputedAt: token.tokenPriceComputedAt ?? null,
+          instances: nodesOf(token, "tokenInstances").map((row) => ({
+            centrifugeId: String(row.centrifugeId),
+            totalIssuance: nullableString(row.totalIssuance),
+          })),
+          orders: p.orderTotals
+            ? {
+                vaults: nodesOf(token, "vaults").map((row) => ({
+                  assetId: String(row.assetId),
+                  centrifugeId: String(row.centrifugeId),
+                  status: vaultStatusFromPostgraphile(row.status),
+                })),
+                epochOutstandingInvests: nodesOf(
+                  token,
+                  "epochOutstandingInvests",
+                ).map((row) => ({
+                  assetId: String(row.assetId),
+                  pendingAssetsAmount: nullableString(row.pendingAssetsAmount),
+                  assetDecimals:
+                    row.asset?.decimals == null
+                      ? null
+                      : Number(row.asset.decimals),
+                })),
+                epochOutstandingRedeems: nodesOf(
+                  token,
+                  "epochOutstandingRedeems",
+                ).map((row) => ({
+                  assetId: String(row.assetId),
+                  pendingSharesAmount: nullableString(row.pendingSharesAmount),
+                })),
+                epochInvestOrders: nodesOf(token, "epochInvestOrders").map(
+                  (row) => ({
+                    assetId: String(row.assetId),
+                    approvedAt: row.approvedAt ?? null,
+                    issuedAt: row.issuedAt ?? null,
+                    approvedAssetsAmount: nullableString(
+                      row.approvedAssetsAmount,
+                    ),
+                    assetDecimals:
+                      row.asset?.decimals == null
+                        ? null
+                        : Number(row.asset.decimals),
+                  }),
+                ),
+                epochRedeemOrders: nodesOf(token, "epochRedeemOrders").map(
+                  (row) => ({
+                    assetId: String(row.assetId),
+                    approvedAt: row.approvedAt ?? null,
+                    revokedAt: row.revokedAt ?? null,
+                    approvedSharesAmount: nullableString(
+                      row.approvedSharesAmount,
+                    ),
+                  }),
+                ),
+                pendingInvestOrders: (pendingInvests.get(token.id) ?? []).map(
+                  (row) => ({
+                    assetId: String(row.assetId),
+                    queuedAssetsAmount: nullableString(row.queuedAssetsAmount),
+                  }),
+                ),
+                pendingRedeemOrders: (pendingRedeems.get(token.id) ?? []).map(
+                  (row) => ({
+                    assetId: String(row.assetId),
+                    queuedSharesAmount: nullableString(row.queuedSharesAmount),
+                  }),
+                ),
+                holdingEscrows: (escrows.get(token.id) ?? []).map((row) => ({
+                  assetId: String(row.assetId),
+                  assetPrice: nullableString(row.assetPrice),
+                  escrowProtocolVersion: row.escrow?.protocolVersion ?? null,
+                  hasHolding: row.holding != null,
+                  assetDecimals:
+                    row.asset?.decimals == null
+                      ? null
+                      : Number(row.asset.decimals),
+                })),
+              }
+            : null,
+        })),
+      };
+    });
   },
 
   deployments: async (exec) => {
@@ -1348,6 +1712,43 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
           : null,
       };
     });
+  },
+
+  // `holding_escrow_snapshot` filters on `tokenId` alone, so the read goes through
+  // the escrow's accessor, which matches the address exactly (chain_v1 stores it
+  // lowercase); the snapshot key continues with `timestamp`, so DESC is newest first.
+  // The decimals come from the escrow's `asset` row, as `holdingEscrows`' do.
+  holdingEscrowDailySnapshots: async (exec, p) => {
+    const data = await exec(
+      `query ($tokenId: String!, $assetId: BigFloat!, $escrowAddress: String!, $first: Int!) {
+        holdingEscrow(tokenId: $tokenId, assetId: $assetId, escrowAddress: $escrowAddress) {
+          asset { decimals }
+          snapshots(first: $first, orderBy: PRIMARY_KEY_DESC) {
+            nodes { timestamp assetAmount }
+          }
+        }
+      }`,
+      {
+        tokenId: p.tokenId,
+        assetId: p.assetId,
+        escrowAddress: p.escrowAddress.toLowerCase(),
+        first: p.limit,
+      },
+    );
+    const escrow = data.holdingEscrow;
+    if (!escrow) {
+      return null;
+    }
+    const nodes: { timestamp: string; assetAmount: unknown }[] =
+      escrow.snapshots.nodes;
+    return {
+      assetDecimals:
+        escrow.asset?.decimals == null ? null : Number(escrow.asset.decimals),
+      snapshots: nodes.map((row): HoldingEscrowDailySnapshotRow => ({
+        timestamp: row.timestamp,
+        assetAmount: nullableString(row.assetAmount),
+      })),
+    };
   },
 
   // `issuedAt: null` is a plain equality, so `condition` expresses it.
@@ -1609,7 +2010,7 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
     const data = await exec(
       `query ($first: Int!, $tokenId: String!) {
         offRampAddresses(first: $first, condition: { tokenId: $tokenId }) {
-          nodes { centrifugeId assetAddress receiverAddress asset { id } }
+          nodes { centrifugeId assetAddress receiverAddress isEnabled asset { id } }
         }
       }`,
       { first: MAX, tokenId: p.tokenId },
@@ -1619,6 +2020,7 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
       .map((row: any) => ({
         assetAddress: row.assetAddress,
         receiverAddress: row.receiverAddress,
+        isEnabled: row.isEnabled === true,
         asset: row.asset ? { id: String(row.asset.id) } : null,
       }));
   },
@@ -1770,6 +2172,82 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
           poolId: String(row.poolId),
         };
       }),
+      totalCount: data.investorTransactions.totalCount,
+    };
+  },
+
+  /**
+   * Every holder's rows of one share class, so unlike `investorTransactions`
+   * it never filters on `account`, the column a few rows carry with a wrong
+   * `bytes32` decode: such a row shows a wrong address rather than going
+   * missing. `poolId`, `tokenId` and `type` are index-backed, so `types` is an
+   * `in` on the server, and the token and currency asset come through the
+   * row's relations: one request per page. The rows of one block share a
+   * `createdAt`, so the primary key breaks ties to keep offset pages stable.
+   */
+  tokenTransactions: async (exec, p) => {
+    const filter: Record<string, unknown> = {
+      poolId: { equalTo: p.poolId },
+      tokenId: { equalTo: p.tokenId },
+    };
+    if (p.types !== undefined) {
+      filter.type = { in: p.types };
+    }
+    const data = await exec(
+      `query ($first: Int!, $offset: Int!, $filter: InvestorTransactionFilter!) {
+        investorTransactions(
+          first: $first
+          offset: $offset
+          filter: $filter
+          orderBy: [CREATED_AT_DESC, PRIMARY_KEY_DESC]
+        ) {
+          nodes {
+            type account fromAccount toAccount fromCentrifugeId toCentrifugeId
+            holderKind centrifugeId epochIndex tokenAmount tokenPrice
+            currencyAmount createdAt createdAtTxHash createdAtLogIndex
+            token { name symbol decimals }
+            currencyAsset { id address symbol decimals }
+          }
+          totalCount
+        }
+      }`,
+      { first: p.limit, offset: p.offset, filter },
+    );
+    return {
+      items: data.investorTransactions.nodes.map((row: any) => ({
+        type: toInvestorTransactionType(row.type),
+        account: row.account,
+        fromAccount: row.fromAccount ?? null,
+        toAccount: row.toAccount ?? null,
+        fromCentrifugeId:
+          row.fromCentrifugeId == null ? null : String(row.fromCentrifugeId),
+        toCentrifugeId:
+          row.toCentrifugeId == null ? null : String(row.toCentrifugeId),
+        holderKind: row.holderKind,
+        centrifugeId: String(row.centrifugeId),
+        epochIndex: row.epochIndex ?? null,
+        tokenAmount: row.tokenAmount ?? null,
+        tokenPrice: row.tokenPrice ?? null,
+        currencyAmount: row.currencyAmount ?? null,
+        currencyAsset: row.currencyAsset
+          ? {
+              decimals: Number(row.currencyAsset.decimals),
+              symbol: row.currencyAsset.symbol,
+              id: String(row.currencyAsset.id),
+              address: row.currencyAsset.address,
+            }
+          : null,
+        token: row.token
+          ? {
+              name: row.token.name,
+              symbol: row.token.symbol,
+              decimals: String(row.token.decimals),
+            }
+          : null,
+        txHash: row.createdAtTxHash,
+        logIndex: Number(row.createdAtLogIndex),
+        createdAt: row.createdAt,
+      })),
       totalCount: data.investorTransactions.totalCount,
     };
   },
@@ -2029,6 +2507,65 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
     }));
   },
 
+  /**
+   * The primary key after `CREATED_AT_DESC` makes the order total, so a cursor
+   * never repeats or skips a row of one block time. `kind` is not filterable on
+   * public-api, so pages are read until `limit` script rows are collected.
+   */
+  onchainPmExecutions: async (exec, p, ctx) => {
+    type ExecutionNode = Omit<
+      OnchainPmExecutionRow,
+      "centrifugeId" | "logIndex"
+    > & {
+      kind: string;
+      centrifugeId: string | number;
+      logIndex: number | string;
+    };
+    const pages = cursorPages<ExecutionNode>(
+      exec,
+      "onchainPmExecutions",
+      `query ($first: Int!, $after: Cursor, $poolId: BigFloat!) {
+        onchainPmExecutions(
+          first: $first, after: $after,
+          filter: { poolId: { equalTo: $poolId } },
+          orderBy: [CREATED_AT_DESC, PRIMARY_KEY_DESC]
+        ) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            kind centrifugeId strategistAddress scriptHash createdAt
+            createdAtTxHash logIndex
+          }
+        }
+      }`,
+      { poolId: p.poolId },
+      Math.min(p.limit, ctx.dimensionCap),
+    );
+    const rows: OnchainPmExecutionRow[] = [];
+    for await (const nodes of pages) {
+      for (const node of nodes) {
+        // A callback run belongs to the script of its transaction.
+        if (node.kind === "CALLBACK") {
+          continue;
+        }
+        if (node.kind !== "SCRIPT") {
+          throw new Error(`OnchainPM execution kind "${node.kind}" is unknown`);
+        }
+        rows.push({
+          centrifugeId: String(node.centrifugeId),
+          strategistAddress: node.strategistAddress,
+          scriptHash: node.scriptHash,
+          createdAt: node.createdAt,
+          createdAtTxHash: node.createdAtTxHash,
+          logIndex: Number(node.logIndex),
+        });
+        if (rows.length >= p.limit) {
+          return rows;
+        }
+      }
+    }
+    return rows;
+  },
+
   shareManagerCalls: async (exec, p, ctx) => {
     type ManagerCallNode = {
       messageId: string;
@@ -2170,19 +2707,31 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
    * the boundary `snapshot:DailySnapshotTrigger:carried` (backend#871); a
    * filter on `trigger` would drop the carried rows and leave the per-network
    * sum short by a chain.
+   *
+   * One page at `offset`. The primary key breaks the ties of one timestamp,
+   * which every network of a day shares, so consecutive pages neither repeat
+   * nor skip a row.
    */
   sharePricesReport: async (exec, p) => {
+    const filter: Record<string, unknown> = { tokenId: { in: p.tokenIds } };
+    if (p.from !== undefined || p.to !== undefined) {
+      filter.timestamp = {
+        ...(p.from !== undefined ? { greaterThanOrEqualTo: p.from } : {}),
+        ...(p.to !== undefined ? { lessThanOrEqualTo: p.to } : {}),
+      };
+    }
     const data = await exec(
-      `query ($filter: TokenInstanceSnapshotFilter!, $first: Int!) {
+      `query ($filter: TokenInstanceSnapshotFilter!, $first: Int!, $offset: Int!) {
         tokenInstanceSnapshots(
           filter: $filter
-          orderBy: [TIMESTAMP_DESC]
+          orderBy: [TIMESTAMP_DESC, PRIMARY_KEY_ASC]
           first: $first
+          offset: $offset
         ) {
           nodes { tokenId timestamp totalIssuance tokenPrice triggerChainId }
         }
       }`,
-      { filter: { tokenId: { in: p.tokenIds } }, first: p.limit },
+      { filter, first: p.limit, offset: p.offset },
     );
     return {
       tokenInstanceSnapshots: { items: data.tokenInstanceSnapshots.nodes },
@@ -2408,6 +2957,32 @@ export const PUBLIC_API_RESOLVERS: Partial<Record<SdkQueryName, Resolver>> = {
     // Every other field passes through untouched; only the enum label is
     // renamed, because PostGraphile spells it SCREAMING_SNAKE and the SDK's
     // `ManagerProgress` union does not.
+    return nodes.map((row) => ({
+      ...row,
+      crosschainInProgress: toManagerProgress(row.crosschainInProgress),
+    }));
+  },
+
+  poolManagersByAddress: async (exec, p, ctx) => {
+    // The primary key leads with `address`, so the condition is an index read.
+    const nodes = await readAllPages<Record<string, unknown>>(
+      exec,
+      "poolManagers",
+      `query ($first: Int!, $after: Cursor, $address: String!) {
+        poolManagers(
+          first: $first, after: $after,
+          condition: { address: $address }, orderBy: PRIMARY_KEY_ASC
+        ) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            isHubManager isBalancesheetManager crosschainInProgress
+            address centrifugeId poolId
+          }
+        }
+      }`,
+      { address: p.address.toLowerCase() },
+      ctx.dimensionCap,
+    );
     return nodes.map((row) => ({
       ...row,
       crosschainInProgress: toManagerProgress(row.crosschainInProgress),

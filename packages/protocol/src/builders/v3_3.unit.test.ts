@@ -28,6 +28,7 @@ import {
   encodeAdapterFailoverStewardPayload,
   encodeBaseTransferHookPayload,
   encodeBatchRequestManagerPayload,
+  encodeBridgeCircuitBreakerPayload,
   encodeOnchainPMPolicyPayload,
   encodeOnOffRampPayload,
   encodeOracleValuationFeederPayload,
@@ -749,6 +750,173 @@ describe("fromHub payload encoders match the targets' decode layouts", () => {
         pricePoolPerAsset: PRICE,
       }),
     ).toThrow(BuilderArgumentMismatchError);
+  });
+});
+
+describe("BridgeCircuitBreaker payloads", () => {
+  const breakerAbi = ABIS_V3_3.BridgeCircuitBreaker;
+  /** The event `fromHub` emits for a kind carries the payload's fields after the kind, behind the pool id. */
+  function eventTail(name: string) {
+    const event = breakerAbi.find(
+      (item) => item.type === "event" && item.name === name,
+    );
+    if (!event || event.type !== "event") {
+      throw new Error(`no event ${name}`);
+    }
+    return event.inputs.slice(1).map(({ type }) => ({ type }));
+  }
+  const layout = (name: string) => [{ type: "uint8" }, ...eventTail(name)];
+  const transfer = {
+    scId: SC_ID,
+    originCentrifugeId: "2",
+    targetCentrifugeId: "3",
+    sender: WHO,
+    receiver: OTHER,
+    amount: "1000000",
+  };
+
+  it("SetPaused: (uint8 0, bytes16 scId, bool isPaused)", () => {
+    expect(layout("SetPaused")).toEqual([
+      { type: "uint8" },
+      { type: "bytes16" },
+      { type: "bool" },
+    ]);
+    for (const isPaused of [true, false]) {
+      expect(
+        decodeAbiParameters(
+          layout("SetPaused"),
+          encodeBridgeCircuitBreakerPayload({
+            kind: "setPaused",
+            scId: SC_ID,
+            isPaused,
+          }),
+        ),
+      ).toEqual([0, SC_ID, isPaused]);
+    }
+  });
+
+  it("SetRateLimit: (uint8 1, bytes16 scId, uint16 centrifugeId, uint128 max, uint32 windowSeconds)", () => {
+    expect(layout("SetRateLimit")).toEqual([
+      { type: "uint8" },
+      { type: "bytes16" },
+      { type: "uint16" },
+      { type: "uint128" },
+      { type: "uint32" },
+    ]);
+    expect(
+      decodeAbiParameters(
+        layout("SetRateLimit"),
+        encodeBridgeCircuitBreakerPayload({
+          kind: "setRateLimit",
+          scId: SC_ID,
+          centrifugeId: "2",
+          max: "340282366920938463463374607431768211455",
+          windowSeconds: "86400",
+        }),
+      ),
+    ).toEqual([1, SC_ID, 2, (1n << 128n) - 1n, 86400]);
+  });
+
+  it("accepts a window of 0, which CircuitBreakerGuard reads as a cap per block, and refuses one past uint32", () => {
+    for (const max of ["0", "1"]) {
+      expect(
+        decodeAbiParameters(
+          layout("SetRateLimit"),
+          encodeBridgeCircuitBreakerPayload({
+            kind: "setRateLimit",
+            scId: SC_ID,
+            centrifugeId: "2",
+            max,
+            windowSeconds: "0",
+          }),
+        ),
+      ).toEqual([1, SC_ID, 2, BigInt(max), 0]);
+    }
+    expect(() =>
+      encodeBridgeCircuitBreakerPayload({
+        kind: "setRateLimit",
+        scId: SC_ID,
+        centrifugeId: "2",
+        max: "1",
+        windowSeconds: "4294967296",
+      }),
+    ).toThrow(BuilderArgumentMismatchError);
+  });
+
+  it.each([
+    ["authorizeTransfer", "AuthorizeTransfer", 2],
+    ["cancelTransferAuthorizations", "CancelTransferAuthorizations", 3],
+  ] as const)(
+    "%s: (uint8 kind, bytes16 scId, uint16 origin, uint16 target, bytes32 sender, bytes32 receiver, uint128 amount), addresses left-aligned",
+    (kind, event, ordinal) => {
+      expect(layout(event)).toEqual([
+        { type: "uint8" },
+        { type: "bytes16" },
+        { type: "uint16" },
+        { type: "uint16" },
+        { type: "bytes32" },
+        { type: "bytes32" },
+        { type: "uint128" },
+      ]);
+      expect(
+        decodeAbiParameters(
+          layout(event),
+          encodeBridgeCircuitBreakerPayload({ kind, ...transfer }),
+        ),
+      ).toEqual([ordinal, SC_ID, 2, 3, bytes32(WHO), bytes32(OTHER), 1000000n]);
+    },
+  );
+
+  it("refuses an authorization no transfer can match: a zero amount or the origin as target", () => {
+    for (const kind of [
+      "authorizeTransfer",
+      "cancelTransferAuthorizations",
+    ] as const) {
+      expect(() =>
+        encodeBridgeCircuitBreakerPayload({ kind, ...transfer, amount: "0" }),
+      ).toThrow(BuilderArgumentMismatchError);
+      expect(() =>
+        encodeBridgeCircuitBreakerPayload({
+          kind,
+          ...transfer,
+          targetCentrifugeId: "2",
+        }),
+      ).toThrow(BuilderArgumentMismatchError);
+      expect(() =>
+        encodeBridgeCircuitBreakerPayload({
+          kind,
+          ...transfer,
+          sender: "0x1234",
+        }),
+      ).toThrow(BuilderArgumentMismatchError);
+    }
+  });
+
+  it("is sent as a local Hub.managerCall to the hub chain's breaker, with no value", () => {
+    const target = hub.addresses.bridgeCircuitBreaker!;
+    const payload = encodeBridgeCircuitBreakerPayload({
+      kind: "setPaused",
+      scId: SC_ID,
+      isPaused: true,
+    });
+    const built = hubManagerCall(hub, {
+      poolId: POOL_ID,
+      centrifugeId: String(hub.centrifugeId),
+      target,
+      payload,
+      label: "BridgeCircuitBreaker.SetPaused",
+      refundAddress: REFUND,
+    });
+    expect(built.value).toBe(0n);
+    expect(decodeHub(built.data).args).toEqual([
+      BigInt(POOL_ID),
+      hub.centrifugeId,
+      bytes32(target),
+      payload,
+      0n,
+      0n,
+      REFUND,
+    ]);
   });
 });
 
