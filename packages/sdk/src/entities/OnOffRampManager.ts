@@ -56,7 +56,8 @@ export class OnOffRampManager extends Entity {
   }
 
   /**
-   * Get the receivers of an OnOffRampManager
+   * Get the receivers of an OnOffRampManager. `isEnabled` is the receiver's state on the spoke: a disabled receiver
+   * stays in the list with `false`, and a receiver just enabled from the hub reads `false` until the spoke applies it.
    */
   receivers() {
     return this._query(['receivers'], () =>
@@ -75,11 +76,20 @@ export class OnOffRampManager extends Entity {
               // the whole list down with it.
               items
                 .filter((item): item is OffRampAddressRow & { asset: { id: string } } => item.asset !== null)
-                .map((item) => ({
-                  assetAddress: item.assetAddress,
-                  receiverAddress: item.receiverAddress,
-                  assetId: new AssetId(item.asset.id),
-                }))
+                .map((item) => {
+                  // A backend older than the flag serves none; passed on, every receiver would read as disabled.
+                  if (typeof item.isEnabled !== 'boolean') {
+                    throw new Error(
+                      `The indexer returned off-ramp receiver ${item.receiverAddress} without a boolean isEnabled.`
+                    )
+                  }
+                  return {
+                    assetAddress: item.assetAddress,
+                    receiverAddress: item.receiverAddress,
+                    isEnabled: item.isEnabled,
+                    assetId: new AssetId(item.asset.id),
+                  }
+                })
           )
         )
       )

@@ -586,7 +586,7 @@ export type MessageV3_3 = {
   type: MessageTypeV3_3
   poolId: PoolId
   subtype?: VaultUpdateKind
-  /** The extra gas the message carries; share transfers and hub manager calls. `GasService` adds it to the message's gas. */
+  /** The extra gas the message carries; share transfers, hub manager calls and vault updates. `GasService` adds it to the message's gas. */
   extraGasLimit?: bigint
 }
 

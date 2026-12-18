@@ -167,11 +167,11 @@ export async function restoredSpokeInventory(
   classCount: number,
   candidates: MigrationSpokeCandidates
 ): Promise<MigrationSpokeInventory> {
-  const inventory = await derivation.spokeInventory(poolId, classCount, candidates)
   const migration = derivation.options.migration
-  if (!migration) return inventory
+  if (!migration) return derivation.spokeInventory(poolId, classCount, candidates)
   const records = new MigrationRecords(derivation.reader, migration, poolId)
   const phase = await records.spokePhase()
+  const inventory = await derivation.spokeInventory(poolId, classCount, candidates, phase < SPOKE_PHASE.offboarded)
   if (phase < SPOKE_PHASE.frozen) return inventory
   return records.restoreOffboarded(derivation, inventory, phase)
 }

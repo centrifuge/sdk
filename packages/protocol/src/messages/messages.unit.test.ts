@@ -288,6 +288,7 @@ describe("emptyMessageV3_3 extraGasLimit", () => {
       [MessageTypeV3_3.InitiateTransferShares, 91],
       [MessageTypeV3_3.ExecuteTransferShares, 73],
       [MessageTypeV3_3.ManagerCallFromHub, 41],
+      [MessageTypeV3_3.UpdateVault, 74],
     ] as const) {
       const empty = emptyMessageV3_3(type, poolId);
       const priced = emptyMessageV3_3(type, poolId, undefined, 123_456n);

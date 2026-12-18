@@ -25,6 +25,7 @@ import {
 } from '@centrifuge/protocol'
 import type {
   CrosschainMessageRow,
+  OnchainPmExecutionRow,
   PoolAdapterRow,
   PoolManagerRow,
   PoolMigrationRow,
@@ -87,6 +88,7 @@ import {
 } from '../utils/workflowExecute.js'
 import { Basin } from './Basin.js'
 import { computePolicyRoot } from './OnchainPM.js'
+import { onchainPMExecutionsLimit, toOnchainPMExecutions, type OnchainPMExecution } from './onchainPmExecutions.js'
 import {
   assertRootReproduces,
   compileLeaf,
@@ -131,6 +133,7 @@ import {
   migrationFingerprint,
   migrationOperationChain,
   migrationOperationMessages,
+  migrationPricedScIds,
   migrationRelayTargets,
   migrationRecordName,
   MigrationSimulationError,
@@ -145,7 +148,12 @@ import {
   type PoolMigration,
 } from './PoolMigration.js'
 import { deriveMigrationHubInputs, deriveMigrationSpokeInputs } from './migrationInputsRead.js'
-import { activeSpokesOf, migrationSpokeCandidates, type MigrationSpokeCandidates } from './migrationSpokes.js'
+import {
+  activeSpokesOf,
+  chainsThatCanHold,
+  migrationSpokeCandidates,
+  type MigrationSpokeCandidates,
+} from './migrationSpokes.js'
 import { deriveMigrationPlan, migrationPlanKey, rampIdsOf, type MigrationPlanOptions } from './migrationPlanRead.js'
 import type { MigrationRampId } from './migrationLanes.js'
 import {
@@ -206,14 +214,37 @@ export type AdapterProgress = 'Enabled' | 'Disabled' | null
  */
 export type ManagerProgress = 'CanManage' | 'CanNotManage' | null
 
-/** Per-manager live + in-flight state for a pool, as returned by {@link Pool.balanceSheetManagerStatus}. */
-export type BalanceSheetManagerStatus = {
+/** The protocol contract a spoke manager is on its own chain, or `'Custom'` for any other address. */
+export type SpokeManagerType = 'AsyncRequestManager' | 'SyncManager' | 'QueueManager' | 'ShareManager' | 'Custom'
+
+/** Per-manager live + in-flight state for a pool, as returned by {@link Pool.spokeManagerStatus}. */
+export type SpokeManagerStatus = {
   address: HexString
   centrifugeId: number
-  type: 'AsyncRequestManager' | 'SyncManager' | 'Custom'
+  type: SpokeManagerType
   /** The live, confirmed state on the spoke chain. */
   isBalancesheetManager: boolean
   crosschainInProgress: ManagerProgress
+}
+
+/** @deprecated Renamed to {@link SpokeManagerStatus}. */
+export type BalanceSheetManagerStatus = SpokeManagerStatus
+
+/** The protocol contracts of one chain that can be spoke managers, by lowercase address. */
+function spokeManagerTypes(context: {
+  asyncRequestManager: HexString
+  syncManager: HexString
+  queueManager?: HexString
+  shareManager?: HexString
+}): Map<string, SpokeManagerType> {
+  const types = new Map<string, SpokeManagerType>([
+    [context.asyncRequestManager.toLowerCase(), 'AsyncRequestManager'],
+    [context.syncManager.toLowerCase(), 'SyncManager'],
+  ])
+  if (context.queueManager) types.set(context.queueManager.toLowerCase(), 'QueueManager')
+  // Only v3.3 deploys a ShareManager, so a v3.2 chain never types one.
+  if (context.shareManager) types.set(context.shareManager.toLowerCase(), 'ShareManager')
+  return types
 }
 
 /** Per-deployed-address live + in-flight balance sheet manager state, as returned by {@link PoolNetwork.onOfframpManagerStatus}. */
@@ -451,37 +482,29 @@ export class Pool extends Entity {
   }
 
   /**
-   * Get the managers on the Balance Sheet.
+   * Get the spoke managers: the managers on each network's Balance Sheet.
    * These managers can transfer funds to and from the balance sheet.
    */
-  balanceSheetManagers() {
+  spokeManagers() {
     // Uncached on purpose: this is the set authorization checks read (`isBalanceSheetManager`), and a
     // grant or revoke lands here between a manager acting and the UI reflecting it. A stale cached
     // answer would either hide a live manager or vouch for a revoked one, so each subscriber reads
     // through. The underlying `_managers()` indexer query is itself cached, so this is not a chain
     // fetch per subscriber.
-    return this._query(null, () => {
-      return combineLatest([this._managers(), this._root.protocolContext(this.id)]).pipe(
-        map(([managers, { asyncRequestManager, syncManager }]) => {
-          return managers
+    return this._query(null, () =>
+      this._typedSpokeManagers().pipe(
+        map((managers) =>
+          managers
             .filter((manager) => manager.isBalancesheetManager)
-            .map((manager) => {
-              let type = 'Custom'
-              if (manager.address.toLowerCase() === asyncRequestManager.toLowerCase()) {
-                type = 'AsyncRequestManager'
-              } else if (manager.address.toLowerCase() === syncManager.toLowerCase()) {
-                type = 'SyncManager'
-              }
-
-              return {
-                address: manager.address,
-                centrifugeId: manager.centrifugeId,
-                type,
-              }
-            })
-        })
+            .map(({ address, centrifugeId, type }) => ({ address, centrifugeId, type }))
+        )
       )
-    })
+    )
+  }
+
+  /** @deprecated Renamed to {@link spokeManagers}. */
+  balanceSheetManagers() {
+    return this.spokeManagers()
   }
 
   /**
@@ -542,7 +565,7 @@ export class Pool extends Entity {
   isBalanceSheetManager(centrifugeId: CentrifugeId, address: HexString) {
     const addr = address.toLowerCase()
     return this._query(['isBalanceSheetManager', centrifugeId, this.id.toString(), addr], () => {
-      return this.balanceSheetManagers().pipe(
+      return this.spokeManagers().pipe(
         map((managers) => {
           return managers.some((manager) => manager.centrifugeId === centrifugeId && manager.address === addr)
         })
@@ -659,7 +682,9 @@ export class Pool extends Entity {
 
   /**
    * Every network of the pool with what its `isActive` read answered: `unreadable` when the read
-   * failed or took over 5 s, which is not the same as `inactive`.
+   * failed or took over 5 s, which is not the same as `inactive`. A network that deploys neither
+   * v3.2 nor the pool's version cannot hold the pool: it is `inactive` and is not read. Every network
+   * is read when the pool's version does not answer in 5 s.
    * @internal
    */
   _networkReadings() {
@@ -672,17 +697,26 @@ export class Pool extends Entity {
           switchMap((networks) => {
             if (networks.length === 0) return of([])
 
-            return combineLatest(
-              networks.map((network) =>
-                network.isActive().pipe(
-                  // Because this is fetching from multiple networks and we're waiting on all of them before returning a value,
-                  // we want a timeout in case one of the endpoints is too slow
-                  timeout({ first: 5000 }),
-                  map((isActive): NetworkReadingState => (isActive ? 'active' : 'inactive')),
-                  catchError(() => of<NetworkReadingState>('unreadable'))
+            return defer(() => chainsThatCanHold(this._root, this)).pipe(
+              timeout({ first: 5000 }),
+              catchError(() => of(() => true)),
+              switchMap((canHoldPool) =>
+                combineLatest(
+                  networks.map((network) =>
+                    canHoldPool(network.centrifugeId)
+                      ? network.isActive().pipe(
+                          // Because this is fetching from multiple networks and we're waiting on all of them before returning a value,
+                          // we want a timeout in case one of the endpoints is too slow
+                          timeout({ first: 5000 }),
+                          map((isActive): NetworkReadingState => (isActive ? 'active' : 'inactive')),
+                          catchError(() => of<NetworkReadingState>('unreadable'))
+                        )
+                      : of<NetworkReadingState>('inactive')
+                  )
                 )
-              )
-            ).pipe(map((states) => networks.map((network, index) => ({ network, state: states[index]! }))))
+              ),
+              map((states) => networks.map((network, index) => ({ network, state: states[index]! })))
+            )
           })
         )
     )
@@ -3010,7 +3044,8 @@ export class Pool extends Entity {
       const messages = migrationOperationMessages(
         self.id,
         operation,
-        await migrationRelayTargets(ctx.publicClient, self.id, operation, self._root.config.environment)
+        await migrationRelayTargets(ctx.publicClient, self.id, operation, self._root.config.environment),
+        await migrationPricedScIds(self._root, ctx.publicClient, self.id, operation)
       )
       if (!ctx.isBatching && !ctx.isBuilding) {
         // The relays' fee is part of the value the gateway checks, so the call is simulated with it.
@@ -3084,7 +3119,8 @@ export class Pool extends Entity {
           const messages = migrationOperationMessages(
             self.id,
             operation,
-            await migrationRelayTargets(ctx.publicClient, self.id, operation, environment)
+            await migrationRelayTargets(ctx.publicClient, self.id, operation, environment),
+            await migrationPricedScIds(self._root, ctx.publicClient, self.id, operation)
           )
           const value = await valueWithMessageFees(
             ctx,
@@ -3401,6 +3437,26 @@ export class Pool extends Entity {
   }
 
   /**
+   * The pool's OnchainPM script runs on every network, newest first, read from the indexer. Top-level runs only: a
+   * callback run belongs to the script that called it and is not listed. Runs of one block time keep the indexer's
+   * key order (network as text, transaction hash, log index, all descending), not their order in the block, so the
+   * order is stable between reads. A run made moments ago is missing until the indexer has processed it.
+   * @param options.limit The most runs to return, 1 to 1000; 1000 when left out.
+   * @returns A query: await it for the runs or subscribe to it for updates. Empty when the pool has none.
+   * @throws {RangeError} Synchronously, when `limit` is not a whole number from 1 to 1000.
+   */
+  onchainPMExecutions(options: { limit?: number } = {}): Query<OnchainPMExecution[]> {
+    const limit = onchainPMExecutionsLimit(options.limit)
+    return this._query(['onchainPMExecutions', limit], () =>
+      this._root._queryData<OnchainPmExecutionRow[], OnchainPMExecution[]>(
+        'onchainPmExecutions',
+        { poolId: this.id.toString(), limit },
+        toOnchainPMExecutions
+      )
+    )
+  }
+
+  /**
    * Query cross-chain messages (indexer-side: `CrosschainPayload`) for this
    * pool. Without a filter, returns the most recent batch across all routes
    * and statuses; `filter.status` is the common case (e.g. `'InTransit'` for
@@ -3534,34 +3590,55 @@ export class Pool extends Entity {
    * `crosschainInProgress` flags a grant/revoke that was triggered on the hub
    * but has not yet been confirmed on the spoke (`null` once settled).
    *
-   * Unlike `balanceSheetManagers()` — which only returns the confirmed set, and
+   * Unlike `spokeManagers()` — which only returns the confirmed set, and
    * is what actual authorization checks (`isBalanceSheetManager()`) rely on —
    * this also surfaces managers still in transit, for display purposes.
    */
-  balanceSheetManagerStatus(): Query<BalanceSheetManagerStatus[]> {
-    return this._query(['balanceSheetManagerStatus', this.id.toString()], () => {
-      return combineLatest([this._managers(), this._root.protocolContext(this.id)]).pipe(
-        map(([managers, { asyncRequestManager, syncManager }]) => {
-          return managers
+  spokeManagerStatus(): Query<SpokeManagerStatus[]> {
+    return this._query(['spokeManagerStatus', this.id.toString()], () =>
+      this._typedSpokeManagers().pipe(
+        map((managers) =>
+          managers
             .filter((manager) => manager.isBalancesheetManager || manager.crosschainInProgress != null)
-            .map((manager) => {
-              let type: BalanceSheetManagerStatus['type'] = 'Custom'
-              if (manager.address.toLowerCase() === asyncRequestManager.toLowerCase()) {
-                type = 'AsyncRequestManager'
-              } else if (manager.address.toLowerCase() === syncManager.toLowerCase()) {
-                type = 'SyncManager'
-              }
-
-              return {
-                address: manager.address,
-                centrifugeId: manager.centrifugeId,
-                type,
-                isBalancesheetManager: manager.isBalancesheetManager,
-                crosschainInProgress: manager.crosschainInProgress as ManagerProgress,
-              }
-            })
-        })
+            .map((manager) => ({
+              address: manager.address,
+              centrifugeId: manager.centrifugeId,
+              type: manager.type,
+              isBalancesheetManager: manager.isBalancesheetManager,
+              crosschainInProgress: manager.crosschainInProgress,
+            }))
+        )
       )
-    })
+    )
+  }
+
+  /** @deprecated Renamed to {@link spokeManagerStatus}. */
+  balanceSheetManagerStatus(): Query<SpokeManagerStatus[]> {
+    return this.spokeManagerStatus()
+  }
+
+  /**
+   * Every manager row with its protocol type. A row is compared with the protocol context of its own
+   * chain, since a spoke's contract addresses need not match the hub's.
+   * @internal
+   */
+  _typedSpokeManagers() {
+    return this._managers().pipe(
+      switchMap((managers) => {
+        const chains = [...new Set(managers.map((manager) => manager.centrifugeId))]
+        if (chains.length === 0) return of([])
+        return combineLatest(
+          chains.map((centrifugeId) => this._root.protocolContext({ poolId: this.id, centrifugeId }))
+        ).pipe(
+          map((contexts) => {
+            const typesOf = new Map(chains.map((centrifugeId, i) => [centrifugeId, spokeManagerTypes(contexts[i]!)]))
+            return managers.map((manager) => ({
+              ...manager,
+              type: typesOf.get(manager.centrifugeId)?.get(manager.address) ?? ('Custom' as SpokeManagerType),
+            }))
+          })
+        )
+      })
+    )
   }
 }

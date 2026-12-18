@@ -814,7 +814,7 @@ export class PoolNetwork extends Entity {
    */
   onOfframpManager(scId: ShareClassId) {
     return this._query(['onOfframpManager', scId.toString()], () =>
-      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.balanceSheetManagers()]).pipe(
+      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.spokeManagers()]).pipe(
         map(([deployedOnOffRampManagers, balanceSheetManagers]) => {
           if (!deployedOnOffRampManagers.length) {
             throw new Error('OnOffRampManager not found')
@@ -854,7 +854,7 @@ export class PoolNetwork extends Entity {
       this._protocolContext().pipe(
         switchMap(({ shareManager }) => {
           if (!shareManager) return of(null)
-          return this.pool.balanceSheetManagerStatus().pipe(
+          return this.pool.spokeManagerStatus().pipe(
             map((managers) => {
               const status = managers.find(
                 (manager) => manager.centrifugeId === this.centrifugeId && addressesEqual(manager.address, shareManager)
@@ -882,7 +882,7 @@ export class PoolNetwork extends Entity {
    */
   onOfframpManagerStatus(scId: ShareClassId): Query<OnOfframpManagerStatus[]> {
     return this._query(['onOfframpManagerStatus', scId.toString()], () =>
-      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.balanceSheetManagerStatus()]).pipe(
+      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.spokeManagerStatus()]).pipe(
         map(([deployedOnOffRampManagers, managerStatus]) => {
           const statusByAddress = new Map(
             managerStatus
@@ -944,7 +944,7 @@ export class PoolNetwork extends Entity {
   private async _newestUnregisteredOnOffRamp(scId: ShareClassId) {
     const [ramps, balanceSheetManagers] = await Promise.all([
       firstValueFrom(this._deployedOnOffRampManagers(scId)),
-      firstValueFrom(this.pool.balanceSheetManagers()),
+      firstValueFrom(this.pool.spokeManagers()),
     ])
     const newest = newestOnOffRamp(ramps)
     if (!newest) {

@@ -24,6 +24,11 @@ export type SharePricesReportFilter = DataReportFilter & {
   shareClassId?: ShareClassId
 }
 
+/** The catalogue's page ceiling. */
+const PAGE = 1000
+/** A guard against a source that ignores `offset` and answers the same full page forever. */
+const MAX_ROWS = 1_000_000
+
 type SharePriceData = {
   tokenInstanceSnapshots: {
     items: {
@@ -48,30 +53,67 @@ export class PoolSharePricesReport extends Entity {
 
   /**
    * Get the share prices report for a pool.
+   *
+   * With no `limit`, the report covers every snapshot between `from` and `to` (milliseconds since the epoch, both
+   * inclusive, either optional), read page by page; a `from` after `to` is refused. A `limit` (at most 1000) reads
+   * only the newest `limit` snapshot rows, one per share class, network and day.
    * @param filter - The filter for the report.
    * @returns The share prices report.
    */
   report(filter: SharePricesReportFilter = {}) {
-    const { from, to, groupBy, limit } = filter
-    return this._query(['report', from?.toString(), to?.toString(), groupBy?.toString(), limit?.toString()], () =>
+    const { from, to, groupBy, limit, shareClassId } = filter
+    const keys = [from, to, groupBy, limit, shareClassId].map((value) => value?.toString())
+    return this._query(['report', ...keys], () =>
       combineLatest([this.pool._shareClassIds(), this.pool.decimals()]).pipe(
-        switchMap(([shareClassIds, poolDecimals]) =>
-          this._root
+        switchMap(([shareClassIds, poolDecimals]) => {
+          const vars = {
+            tokenIds: shareClassIds
+              .filter((id) => !filter.shareClassId || filter.shareClassId.equals(id))
+              .map((id) => id.toString()),
+            ...(from !== undefined ? { from: new Date(from).toISOString() } : {}),
+            ...(to !== undefined ? { to: new Date(to).toISOString() } : {}),
+          }
+          return this._root
             ._queryData<SharePriceData>(
               'sharePricesReport',
-              {
-                tokenIds: shareClassIds
-                  .filter((id) => !filter.shareClassId || filter.shareClassId.equals(id))
-                  .map((id) => id.toString()),
-                ...(limit !== undefined ? { limit } : {}),
-              },
+              { ...vars, limit: limit ?? PAGE, offset: 0 },
               undefined,
               60 * 60 * 1000
             )
-            .pipe(map((data) => this._process(data, filter, poolDecimals)))
-        )
+            .pipe(
+              switchMap((first) => (limit !== undefined ? [first] : this._readLaterPages(vars, first))),
+              map((data) => this._process(data, filter, poolDecimals))
+            )
+        })
       )
     )
+  }
+
+  /**
+   * The pages after a full first page, read whenever the first page is fetched rather than cached and polled on
+   * their own: a later page polled apart from the first would page over a different set of rows. Every network of
+   * a day shares one timestamp, so offset paging holds only on a total order, and every transport breaks that tie on
+   * the row's key: public-api with `PRIMARY_KEY_ASC`, the REST endpoint in its SQL, and api-v3 because Ponder
+   * appends the table's primary key to any `orderBy`. Rows written between two reads then land at or near the
+   * newest end and only push rows onto the next page, so a row can repeat but not go missing, and `_process` keeps
+   * one row per day, share class and network, so a repeat is not counted twice.
+   */
+  private async _readLaterPages(vars: Record<string, unknown>, first: SharePriceData): Promise<SharePriceData> {
+    const items = [...first.tokenInstanceSnapshots.items]
+    let page = first.tokenInstanceSnapshots.items
+    for (let offset = PAGE; page.length >= PAGE; offset += PAGE) {
+      if (offset >= MAX_ROWS) {
+        throw new Error(`The share prices report read ${MAX_ROWS} snapshot rows and more remain; refusing to read on.`)
+      }
+      const next = await this._root._queryDataOnce<SharePriceData>('sharePricesReport', {
+        ...vars,
+        limit: PAGE,
+        offset,
+      })
+      page = next.tokenInstanceSnapshots.items
+      items.push(...page)
+    }
+    return { tokenInstanceSnapshots: { items } }
   }
 
   /** @internal */

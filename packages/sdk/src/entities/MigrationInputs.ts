@@ -535,10 +535,10 @@ export class MigrationInputsDerivation {
     return sweep
   }
 
-  async liveGatewayManagers(poolId: PoolId, candidates: readonly HexString[]): Promise<HexString[]> {
+  async liveGatewayManagers(poolId: PoolId, candidates: readonly HexString[], sweepLogs = true): Promise<HexString[]> {
     const [indexed, sweep] = await Promise.all([
       this.liveManagers(poolId, this.v32.gateway, candidates),
-      this.gatewayManagerSweep(poolId),
+      sweepLogs ? this.gatewayManagerSweep(poolId) : { managers: [] },
     ])
     return unique([...indexed, ...sweep.managers])
   }
@@ -1253,7 +1253,8 @@ export class MigrationInputsDerivation {
   async spokeInventory(
     poolId: PoolId,
     hubClassCount: number,
-    candidates: MigrationSpokeCandidates
+    candidates: MigrationSpokeCandidates,
+    sweepGatewayLogs = true
   ): Promise<MigrationSpokeInventory> {
     const { scIds, tokens } = await this.spokeClasses(poolId, hubClassCount)
     const { assetIds, assets } = await this.registeredAssets(true, false)
@@ -1264,7 +1265,7 @@ export class MigrationInputsDerivation {
         return live
       }),
       this.liveManagers(poolId, this.v32.balanceSheet, [...candidates.managers, ...candidates.rampInstances]),
-      this.liveGatewayManagers(poolId, candidates.managers),
+      this.liveGatewayManagers(poolId, candidates.managers, sweepGatewayLogs),
     ])
     const [rotationAssets, grantedRamps, syncReserves, assetPrices, hookGrants] = await Promise.all([
       this.rotationAssets(poolId, scIds, assets, tokens),

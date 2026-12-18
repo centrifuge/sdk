@@ -69,7 +69,14 @@ import {
   type ProtocolVersion,
   type Reader,
 } from '@centrifuge/protocol'
-import type { AssetRegistrationRow, BlockchainRow, PoolMigrationRow, PoolRow } from '@centrifuge/queries/core'
+import type {
+  AssetRegistrationRow,
+  BlockchainRow,
+  PoolManagerRow,
+  PoolMigrationRow,
+  PoolRow,
+  PoolSummaryRow,
+} from '@centrifuge/queries/core'
 import { readResponseBody, responseExcerpt } from '@centrifuge/queries/core'
 import { ApiV3UnsupportedError, UnsupportedQueryError } from '@centrifuge/queries/graphql'
 import {
@@ -88,6 +95,15 @@ import { backendTransaction } from './tx/BackendPrepare.js'
 import { Investor } from './entities/Investor.js'
 import { classifyHubCalls } from './entities/hubPolicyPreflight.js'
 import { Pool } from './entities/Pool.js'
+import {
+  poolSummaryCurrency,
+  shareClassOrderTotals,
+  shareClassSummary,
+  type PoolsFilter,
+  type PoolsInclude,
+  type PoolWithInclude,
+} from './entities/poolSummaries.js'
+import { ShareClass } from './entities/ShareClass.js'
 import { migrationFacadeOf, spokePhaseOfRow, type PoolMigration } from './entities/PoolMigration.js'
 import { unindexedRelaysOf } from './entities/migrationPlanRead.js'
 import {
@@ -143,11 +159,27 @@ import { Balance } from './utils/BigInt.js'
 import { parseMarketplaceCatalog } from './utils/catalog.js'
 import { assertCidMatchesContent } from './utils/cid.js'
 import { assertCrosschainMessagingEnabled } from './utils/crosschainHotfix.js'
-import { addEstimateBuffer, estimateBatchBridgeFee } from './utils/gas.js'
+import { addEstimateBuffer, estimateBatchBridgeFee, resolveGasService } from './utils/gas.js'
 import { generateShareClassSalt, randomUint } from './utils/index.js'
 import { createPinning, getUrlFromHash, ipfsPathFromHash, isTrustedGatewayUrl } from './utils/ipfs.js'
 import { hashKey } from './utils/query.js'
+import {
+  apiFailureText,
+  getJson,
+  isFailedVerificationRead,
+  isFinalVerification,
+  LAYER_ZERO_SCAN_API,
+  layerZeroScanMessages,
+  mergeLayerZero,
+  nextVerificationReadDelay,
+  resolveChainlink,
+  safeFailureText,
+  VerificationReadError,
+  type AdapterVerification,
+} from './utils/adapterVerifications.js'
 import { bytes32ToAddress, LAYER_ZERO_ENDPOINT_ABI, readLayerZeroDeliveries } from './utils/layerZeroDelivery.js'
+import type { ManagerCallTargetKind } from './entities/managerCallDescription.js'
+import { resolveManagerCallTarget } from './entities/managerCallTargets.js'
 import {
   CLOSED_BY_FIRST_OFFBOARD,
   judgedSpokesOf,
@@ -221,13 +253,13 @@ const assetDecimalsAbi = (abis: ContractAbis) =>
   )
 
 const WORKFLOW_MARKETPLACE_CID: Record<string, string> = {
-  // centrifuge/workflows release `e9c4645`. Both pins reproduce under canonical UnixFS parameters,
+  // centrifuge/workflows release `ed3d5b3`. Both pins reproduce under canonical UnixFS parameters,
   // which `assertCidMatchesContent` below requires: with verification on, a non-canonical pin means
   // the app refuses its own catalog, so any bump has to come from a publish run whose `verify:cid`
   // gate passed. An unchanged catalog republishes to the same CID, so a pin only needs moving when
   // the catalog's contents change.
-  mainnet: 'bafybeiexhakbvctmpvwaq63uanocu6guntmz4dpf3hlkpcj6oj7umyrl7u',
-  testnet: 'bafybeiey5b4hclu6csg73whsihcvxro6tkigtvmyxkqvliiie7wpayssem',
+  mainnet: 'bafybeibjh6bhzj4j4uzodnrtbgyjpzt3jqoz6ooyn6ne6kmpx7pvwl34lm',
+  testnet: 'bafybeiab6no6g3erjuo22seorhz2cgrfvjdtqxbvv6snydm3wve7w6q5nm',
 }
 
 // `indexerUrl` is POSTed to directly (see `_getIndexerObservable`), so it must be the
@@ -641,9 +673,90 @@ export class Centrifuge {
   /**
    * Get the existing pools on the different chains.
    */
-  pools() {
-    return this._query(['pools'], () =>
-      this._poolRows().pipe(map((rows) => rows.map((row) => new Pool(this, new PoolId(row.id).toString()))))
+  pools(): Query<Pool[]>
+  /**
+   * Get the pools `filter` keeps, in the order the unfiltered list has them. `filter.hubManager`: the pools the address
+   * is a hub manager of, from one indexer read of its manager rows instead of a `pool.isPoolManager` read per pool. A
+   * display filter, never an authorization check.
+   */
+  pools(options: { filter: PoolsFilter }): Query<Pool[]>
+  /**
+   * Get every pool with what `include` asks for. `details` and `orderTotals` come from one indexer request while every
+   * table fits a page; a table past the page is read on by cursor, at most four reads at a time.
+   * @param options - `include.details`: the pool currency and each share class's symbol, price, issuance, NAV, hub and
+   * deployed networks. Pool metadata (name, icon) stays `pool.metadata()`.
+   * `include.orderTotals`, which needs `details`: each share class's pending, queued and approved deposits and
+   * redemptions over its linked vaults, in the pool currency's decimals, totalled as `shareClass.pendingAmounts()`
+   * totals them except that:
+   * - deposits are priced at the asset price the indexer holds on the escrow, not the price read on chain;
+   * - an asset with deposits and no price makes the share class's totals null, where `pendingAmounts()` prices it at 1
+   *   (an asset the hub holds no holding for is priced at 1 in both);
+   * - the queued totals are new: `pendingAmounts()` gives queued amounts per vault only, unpriced;
+   * - redemption totals are share amounts scaled to the currency's decimals, not priced, as in `pendingAmounts()`.
+   * A flag given as a `boolean` rather than a literal makes its field optional.
+   * `filter` keeps only some pools, as it does without `include`.
+   */
+  pools<const I extends PoolsInclude>(options: { include: I; filter?: PoolsFilter }): Query<PoolWithInclude<I>[]>
+  pools(options?: { include?: PoolsInclude; filter?: PoolsFilter }): Query<unknown[]> {
+    const hubManager = options?.filter?.hubManager?.toLowerCase()
+    if (hubManager) {
+      const include = options?.include
+      const all: Query<unknown[]> = include ? this.pools({ include }) : this.pools()
+      const includeKey = include ? `${include.details === true}:${include.orderTotals === true}` : 'none'
+      // The unfiltered read stays shared with every other caller; the filter adds one read of the address's rows.
+      return this._query(['pools', 'hubManager', hubManager, includeKey], () =>
+        combineLatest([all, this._hubManagerPoolIds(hubManager)]).pipe(
+          map(([items, ids]) =>
+            items.filter((item) => ids.has((item instanceof Pool ? item : (item as { pool: Pool }).pool).id.toString()))
+          )
+        )
+      )
+    }
+    if (!options?.include) {
+      return this._query(['pools'], () =>
+        this._poolRows().pipe(map((rows) => rows.map((row) => new Pool(this, new PoolId(row.id).toString()))))
+      )
+    }
+    const details = options.include.details === true
+    const orderTotals = options.include.orderTotals === true
+    // An error emission rather than a throw, so a caller building the include at runtime sees it where it subscribes.
+    if (orderTotals && !details) {
+      return this._query(['pools', 'include', 'invalid'], () =>
+        throwError(() => new Error('pools({ include }): orderTotals needs details'))
+      )
+    }
+    if (!details) {
+      return this._query(['pools', 'include'], () => this.pools().pipe(map((pools) => pools.map((pool) => ({ pool })))))
+    }
+    return this._query(['pools', 'include', orderTotals], () =>
+      this._queryData('poolSummaries', { orderTotals }, (rows: PoolSummaryRow[]) =>
+        rows.map((row) => {
+          const pool = new Pool(this, new PoolId(row.id).toString())
+          const currency = poolSummaryCurrency(row)
+          const poolDecimals = row.decimals ?? currency?.decimals ?? 18
+          const hubCentrifugeId = Number(row.centrifugeId) as CentrifugeId
+          const shareClasses = row.tokens.map((token) => ({
+            shareClass: new ShareClass(this, pool, token.id),
+            ...shareClassSummary(token, poolDecimals, hubCentrifugeId),
+          }))
+          if (!orderTotals) return { pool, details: { currency, shareClasses } }
+          return {
+            pool,
+            details: { currency, shareClasses },
+            orderTotals: row.tokens.map((token) => {
+              // A currency the indexer cannot name falls back to the pool's decimals, the precision of pool amounts.
+              const currencyDecimals = currency?.decimals ?? row.decimals
+              return {
+                shareClassId: new ShareClassId(token.id),
+                totals:
+                  currencyDecimals !== null && token.orders
+                    ? shareClassOrderTotals(token.orders, currencyDecimals, token.decimals)
+                    : null,
+              }
+            }),
+          }
+        })
+      )
     )
   }
 
@@ -662,6 +775,13 @@ export class Centrifuge {
           return row
         })
       )
+    )
+  }
+
+  /** The ids of the pools an address (lowercase) is a hub manager of, from one read of its manager rows. @internal */
+  _hubManagerPoolIds(address: string) {
+    return this._queryData<PoolManagerRow[]>('poolManagersByAddress', { address }).pipe(
+      map((rows) => new Set(rows.filter((row) => row.isHubManager).map((row) => new PoolId(row.poolId).toString())))
     )
   }
 
@@ -1326,30 +1446,149 @@ export class Centrifuge {
   }
 
   async #readLayerZeroDeliveries(fromCentrifugeId: CentrifugeId, toCentrifugeId: CentrifugeId, txHash: HexString) {
-    const { registry } = await this._addressBook()
-    const adaptersOn = (centrifugeId: CentrifugeId) =>
-      Promise.all(
-        registry
-          .versionsForChain(this.#config.environment, centrifugeId)
-          .map((protocolVersion) => this.protocolContext({ centrifugeId, protocolVersion }))
-      ).then((contexts) => [
-        ...new Map(
-          contexts
-            .map((context) => context.layerZeroAdapter)
-            .filter((adapter): adapter is HexString => adapter !== undefined)
-            .map((adapter) => [adapter.toLowerCase(), adapter])
-        ).values(),
-      ])
     const [sourceClient, destinationClient, sourceAdapters, destinationAdapters] = await Promise.all([
       this.getClient(fromCentrifugeId),
       this.getClient(toCentrifugeId),
-      adaptersOn(fromCentrifugeId),
-      adaptersOn(toCentrifugeId),
+      this.#adaptersOn(fromCentrifugeId, 'layerZeroAdapter'),
+      this.#adaptersOn(toCentrifugeId, 'layerZeroAdapter'),
     ])
     return readLayerZeroDeliveries(
       { client: sourceClient, adapters: sourceAdapters },
       { client: destinationClient, adapters: destinationAdapters },
       txHash
+    )
+  }
+
+  /**
+   * What each bridge reports about the messages a transaction on `fromCentrifugeId` sent to `toCentrifugeId`: one entry
+   * per message and adapter, with its stage, its verifiers (LayerZero DVNs, CCIP verifiers), how many optional ones
+   * must verify, whether it waits for manual execution, and an explorer link. Each adapter has its own resolver; an
+   * adapter without one (Axelar, Wormhole, Hyperlane) gives no entry. LayerZero reads LayerZero Scan, matched to the
+   * on-chain {@link layerZeroDeliveries}, which decide whether a message is delivered or stuck. Chainlink reads the
+   * CCIP API, with the message id from the send receipt. A resolver that fails gives one `unknown` entry with its
+   * `error`, a fixed text that never holds a URL. Re-read every 15 seconds until every entry is executed or failed.
+   * After a read with an `error` the wait doubles, up to 5 minutes, and after 10 such reads in a row the query ends
+   * with the last answer. A transaction with no LayerZero or Chainlink leg completes at once with no entry.
+   */
+  adapterVerifications(
+    fromCentrifugeId: CentrifugeId,
+    toCentrifugeId: CentrifugeId,
+    sendTxHash: HexString
+  ): Query<AdapterVerification[]> {
+    const hash = sendTxHash.toLowerCase() as HexString
+    return this._query(
+      ['adapterVerifications', fromCentrifugeId, toCentrifugeId, hash],
+      () =>
+        new Observable<AdapterVerification[]>((subscriber) => {
+          let failedReads = 0
+          let timeout: ReturnType<typeof setTimeout> | undefined
+          let closed = false
+          const read = async () => {
+            const entries = await this.#readAdapterVerifications(fromCentrifugeId, toCentrifugeId, hash)
+            if (closed) return
+            subscriber.next(entries)
+            // An empty list means no leg with a resolver: a wired Chainlink route always gives an entry.
+            if (entries.every(isFinalVerification)) return subscriber.complete()
+            failedReads = isFailedVerificationRead(entries) ? failedReads + 1 : 0
+            const delay = nextVerificationReadDelay(failedReads)
+            if (delay === null) return subscriber.complete()
+            timeout = setTimeout(() => read().catch((error) => subscriber.error(error)), delay)
+          }
+          read().catch((error) => subscriber.error(error))
+          return () => {
+            closed = true
+            clearTimeout(timeout)
+          }
+        })
+    )
+  }
+
+  async #readAdapterVerifications(
+    fromCentrifugeId: CentrifugeId,
+    toCentrifugeId: CentrifugeId,
+    sendTxHash: HexString
+  ): Promise<AdapterVerification[]> {
+    const settle = async (adapter: string, read: () => Promise<AdapterVerification[]>) => {
+      try {
+        return await read()
+      } catch (error) {
+        const failed: AdapterVerification = {
+          adapter,
+          stage: 'unknown',
+          verifiers: [],
+          source: 'none',
+          error: safeFailureText(error, `Could not read the ${adapter} leg`),
+        }
+        return [failed]
+      }
+    }
+    const resolvers: Record<string, () => Promise<AdapterVerification[]>> = {
+      layerZero: async () => {
+        let deliveries: Awaited<ReturnType<Centrifuge['layerZeroDeliveries']>>
+        try {
+          deliveries = await this.#readLayerZeroDeliveries(fromCentrifugeId, toCentrifugeId, sendTxHash)
+        } catch {
+          throw new VerificationReadError('Could not read the LayerZero deliveries')
+        }
+        if (deliveries.length === 0) return []
+        let scan: unknown = null
+        let scanError: string | undefined
+        try {
+          scan = await getJson(`${LAYER_ZERO_SCAN_API}/messages/tx/${sendTxHash}`)
+        } catch (error) {
+          scanError = apiFailureText('LayerZero Scan', error)
+        }
+        const entries = mergeLayerZero(deliveries, layerZeroScanMessages(scan), sendTxHash)
+        return scanError ? entries.map((entry) => ({ ...entry, error: scanError })) : entries
+      },
+      chainlink: async () => {
+        const [sourceClient, sourceAdapters] = await Promise.all([
+          firstValueFrom(this.getClient(fromCentrifugeId)),
+          this.#adaptersOn(fromCentrifugeId, 'chainlinkAdapter'),
+        ]).catch(() => {
+          throw new VerificationReadError('Could not read the Chainlink adapters of the source chain')
+        })
+        return resolveChainlink({ toCentrifugeId, sendTxHash, sourceClient, sourceAdapters, getJson })
+      },
+    }
+    const entries = await Promise.all(Object.entries(resolvers).map(([adapter, read]) => settle(adapter, read)))
+    return entries.flat()
+  }
+
+  /** Our adapter of one bridge on a chain, once per address, across every protocol version deployed there. */
+  async #adaptersOn(centrifugeId: CentrifugeId, key: 'layerZeroAdapter' | 'chainlinkAdapter') {
+    const { registry } = await this._addressBook()
+    const contexts = await Promise.all(
+      registry
+        .versionsForChain(this.#config.environment, centrifugeId)
+        .map((protocolVersion) => this.protocolContext({ centrifugeId, protocolVersion }))
+    )
+    return [
+      ...new Map(
+        contexts
+          .map((context) => context[key])
+          .filter((adapter): adapter is HexString => adapter !== undefined)
+          .map((adapter) => [adapter.toLowerCase(), adapter])
+      ).values(),
+    ]
+  }
+
+  /**
+   * The kind of contract a `ManagerCallFromHub` or `ManagerCallFromSpoke` message of `poolId` targets on
+   * `centrifugeId` (the message's destination), so its payload can be read: pass the result as `managerCallTarget` to
+   * `describeCrosschainMessage` or `crosschainMessageFields`, or to `describeManagerCall`. `target` is the message's
+   * `target` field, an address or a right-padded bytes32. Singletons of every protocol version on the chain are
+   * matched by address, the pool's on/off ramps through the indexer, and the pool's Supervisor on the hub chain by
+   * its getters. `null` when the target is none of them.
+   */
+  managerCallTargetKind(
+    poolId: PoolId,
+    centrifugeId: CentrifugeId,
+    target: HexString
+  ): Query<ManagerCallTargetKind | null> {
+    const address = target.slice(0, 42).toLowerCase() as HexString
+    return this._query(['managerCallTargetKind', poolId.toString(), centrifugeId, address], () =>
+      defer(() => resolveManagerCallTarget(this, poolId, centrifugeId, address))
     )
   }
 
@@ -2872,14 +3111,15 @@ export class Centrifuge {
           : fromCentrifugeId
 
       return combineLatest([this.protocolContext(source), this.getClient(fromCentrifugeId)]).pipe(
-        switchMap(([{ multiAdapter, gasService, contractAbis, protocolVersion }, publicClient]) => {
+        switchMap(async ([ctx, publicClient]) => {
+          const { multiAdapter, contractAbis, protocolVersion } = ctx
           const gasMessagePayloads = types.map((type) => {
             return emptyMessage(type, protocolVersion)
           })
 
           return estimateBatchBridgeFee({
             publicClient,
-            gasService,
+            gasService: await resolveGasService(publicClient, ctx),
             multiAdapter,
             abis: contractAbis,
             gasMessagePayloads,

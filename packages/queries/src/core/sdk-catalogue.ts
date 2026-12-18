@@ -11,6 +11,7 @@ import type {
   DeploymentRow,
   EpochInvestOrderRow,
   EpochRedeemOrderRow,
+  HoldingEscrowDailySnapshots,
   HoldingEscrowRow,
   HubPolicyRow,
   HubTokenSnapshotPriceRow,
@@ -18,9 +19,11 @@ import type {
   InvestOrderState,
   InvestorPortfolioSources,
   InvestorTransactionsPage,
+  InvestorTransactionType,
   MerkleProofManagerRow,
   OffRampAddressRow,
   OffRampRelayerRow,
+  OnchainPmExecutionRow,
   OnOffRampManagerRow,
   OnRampAssetRow,
   CrosschainMessageRow,
@@ -30,11 +33,13 @@ import type {
   PoolMigrationRow,
   PoolMigrationStepRow,
   PoolRow,
+  PoolSummaryRow,
   RedeemOrderRow,
   RedeemOrderState,
   ShareManagerCallRow,
   TokenInstancePositionRow,
   TokenInstanceRow,
+  TokenTransactionsPage,
   VaultRow,
   WhitelistedInvestorsPage,
 } from "./sdk-types";
@@ -114,7 +119,7 @@ const offset = z.number().int().nonnegative().default(0);
  * way around) so `investorTransactions.type` rejects an unrecognised label at
  * the catalogue boundary rather than sending it on to either backend.
  */
-const investorTransactionType = z.enum([
+const investorTransactionTypes = [
   "DEPOSIT_REQUEST_UPDATED",
   "REDEEM_REQUEST_UPDATED",
   "DEPOSIT_REQUEST_CANCELLED",
@@ -131,7 +136,16 @@ const investorTransactionType = z.enum([
   "TRANSFER_OUT",
   "TRANSFER_MINT",
   "TRANSFER_BURN",
-]);
+] as const satisfies readonly InvestorTransactionType[];
+// The other direction: a label added to the union and not here fails to compile.
+const everyInvestorTransactionType: Exclude<
+  InvestorTransactionType,
+  (typeof investorTransactionTypes)[number]
+> extends never
+  ? true
+  : never = true;
+void everyInvestorTransactionType;
+const investorTransactionType = z.enum(investorTransactionTypes);
 
 /** ISO-8601 UTC instant, as every timestamp in this catalogue travels. */
 const isoDateTime = z.string().datetime({ offset: true });
@@ -171,7 +185,7 @@ const basinTokenId = z
 const basinLedgerLimit = z.number().int().positive().max(1000).default(1000);
 
 /**
- * The SDK-facing named query catalogue: the 30 reads `packages/sdk` consumes.
+ * The SDK-facing named query catalogue: the reads `packages/sdk` consumes.
  *
  * Each entry's result type is the wire shape the entity consumes (see
  * `sdk-types.ts`), so every adapter — the public-api graphql adapter, the
@@ -197,6 +211,16 @@ export const sdkCatalogue = {
    * its version.
    */
   pools: defineQuery<PoolRow[]>()("pools", z.object({}).strict()),
+
+  /**
+   * Every pool with its currency and share classes, and with `orderTotals`
+   * each share class's outstanding orders and asset prices, in one request.
+   * public-api only; api-v3 has none of the relations it reads through.
+   */
+  poolSummaries: defineQuery<PoolSummaryRow[]>()(
+    "poolSummaries",
+    z.object({ orderTotals: z.boolean().default(false) }).strict(),
+  ),
 
   /** Asset registrations on a hub chain, with the registered asset joined. */
   assetRegistrations: defineQuery<AssetRegistrationRow[]>()(
@@ -277,6 +301,22 @@ export const sdkCatalogue = {
     "holdingEscrows",
     z.object({ tokenId }).strict(),
   ),
+
+  /**
+   * The newest `limit` daily snapshots of one holding escrow, newest first,
+   * as `timestamp` and `assetAmount`, with the decimals of the escrow's
+   * asset; null when the escrow is unknown.
+   *
+   * The escrow is keyed lowercase, as `chain_v1` stores it, so a checksummed
+   * address finds the same rows. Not the backend catalogue's
+   * `holdingEscrowSnapshots`, which pages every escrow's snapshots after an
+   * ingestion watermark.
+   */
+  holdingEscrowDailySnapshots:
+    defineQuery<HoldingEscrowDailySnapshots | null>()(
+      "holdingEscrowDailySnapshots",
+      z.object({ tokenId, assetId, escrowAddress: address, limit }).strict(),
+    ),
 
   /** The four collections backing the invest-orders view. */
   investOrderState: defineQuery<InvestOrderState>()(
@@ -399,6 +439,24 @@ export const sdkCatalogue = {
       .strict(),
   ),
 
+  /**
+   * A page of a share class's token transactions across every holder, newest
+   * first: transfers, mints, burns and the order events, narrowed to `types`
+   * when given. public-api only; api-v3 has no sender, receiver or holder kind.
+   */
+  tokenTransactions: defineQuery<TokenTransactionsPage>()(
+    "tokenTransactions",
+    z
+      .object({
+        poolId,
+        tokenId,
+        limit,
+        offset,
+        types: z.array(investorTransactionType).min(1).optional(),
+      })
+      .strict(),
+  ),
+
   /** Pool adapters configured between two networks. */
   poolAdapters: defineQuery<PoolAdapterRow[]>()(
     "poolAdapters",
@@ -415,6 +473,17 @@ export const sdkCatalogue = {
   poolManagers: defineQuery<PoolManagerRow[]>()(
     "poolManagers",
     z.object({ poolId }).strict(),
+  ),
+
+  /**
+   * On-chain manager rows of one address across every pool: the pools it holds
+   * a role on, in one read where `poolManagers` takes one per pool. Rows are
+   * unfiltered by role, as in `poolManagers`; the SDK keeps `isHubManager`.
+   * The address matches in any case: the indexer stores it lowercase.
+   */
+  poolManagersByAddress: defineQuery<PoolManagerRow[]>()(
+    "poolManagersByAddress",
+    z.object({ address }).strict(),
   ),
 
   /** The v3.2 to v3.3 migration of a pool with its spokes; null when never armed. */
@@ -443,6 +512,16 @@ export const sdkCatalogue = {
   hubPolicies: defineQuery<HubPolicyRow[]>()(
     "hubPolicies",
     z.object({ poolId }).strict(),
+  ),
+
+  /**
+   * The pool's OnchainPM script runs on every chain, newest first (`createdAt`,
+   * then the primary key, descending). Callback runs belong to the script that
+   * called them and are left out, so `limit` counts script runs.
+   */
+  onchainPmExecutions: defineQuery<OnchainPmExecutionRow[]>()(
+    "onchainPmExecutions",
+    z.object({ poolId, limit }).strict(),
   ),
 
   /** The share class's issues and revokes the hub sent to a remote `ShareManager` (registry name `shareManager`), each with its message's status. */
@@ -510,10 +589,36 @@ export const sdkCatalogue = {
       .strict(),
   ),
 
-  /** Share-price snapshots backing the share prices report. */
+  /**
+   * One page of the per-network share-price snapshots backing the share
+   * prices report, newest first.
+   *
+   * Rows are per token, network and day, so a share class on several networks
+   * passes `limit` within months: the whole series is read page by page on
+   * `offset` until a page comes back short. `from` / `to` bound `timestamp`
+   * inclusively, as on {@link catalogue.sharePriceSnapshots}; like
+   * `shareYieldsReport`'s range they are refused on api-v3. A `from` after
+   * `to` is refused on every target, as the REST endpoint refuses it, rather
+   * than read as an empty series on public-api alone.
+   */
   sharePricesReport: defineQuery<unknown>()(
     "sharePricesReport",
-    z.object({ tokenIds: z.array(tokenId), limit }).strict(),
+    z
+      .object({
+        tokenIds: z.array(tokenId),
+        limit,
+        offset,
+        from: isoDateTime.optional(),
+        to: isoDateTime.optional(),
+      })
+      .strict()
+      .refine(
+        (p) =>
+          p.from === undefined ||
+          p.to === undefined ||
+          new Date(p.from) <= new Date(p.to),
+        { message: "from must not be after to", path: ["from"] },
+      ),
   ),
 
   /**

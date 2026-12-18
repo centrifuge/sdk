@@ -19,5 +19,8 @@
     "allowSyntheticDefaultImports": true,
     "stripInternal": true
   },
-  "include": ["src", "src/**/*.d.ts"]
+  "include": ["src", "src/**/*.d.ts"],
+  "ts-node": {
+    "transpileOnly": true
+  }
 }
