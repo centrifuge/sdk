@@ -24,7 +24,7 @@ import {
   type MigrationInputsOptions,
   type V33Refs,
 } from './MigrationInputs.js'
-import { gatewayDeployedAt, spokeCandidates } from './migrationInputsRead.js'
+import { gatewayDeployedAt, gatewaySweepsOf, spokeCandidates } from './migrationInputsRead.js'
 import {
   migratedPreCheckReport,
   MigrationPreCheck,
@@ -124,7 +124,8 @@ async function siteFor(
       ctx.contractAbis,
       centrifugeId,
       inputsOptions,
-      await gatewayDeployedAt(root, centrifugeId, v32RefsOf(ctx).gateway)
+      await gatewayDeployedAt(root, centrifugeId, v32RefsOf(ctx).gateway),
+      gatewaySweepsOf(root)
     ),
     v32: {
       ...v32RefsOf(ctx),

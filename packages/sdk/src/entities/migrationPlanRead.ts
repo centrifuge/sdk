@@ -11,7 +11,7 @@ import { decodeAbiParameters, zeroAddress, type Abi, type PublicClient } from 'v
 import type { Centrifuge } from '../Centrifuge.js'
 import { CentrifugeError } from '../errors.js'
 import type { HexString } from '../types/index.js'
-import { MessageTypeV3_3, messageV3_3 } from '../types/transaction.js'
+import { MessageTypeV3_3, messageV3_3, type MessageV3_3 } from '../types/transaction.js'
 import { PoolId, type CentrifugeId } from '../utils/types.js'
 import { simulateCalls, withoutRpcUrls } from '../utils/simulateCalls.js'
 import {
@@ -34,6 +34,7 @@ import {
   type MigrationRampId,
 } from './migrationLanes.js'
 import { clientReader, present } from './MigrationInputs.js'
+import { resolveGasService } from '../utils/gas.js'
 import { isV3_3, requireContract } from '../utils/protocolVersion.js'
 import { parseAbi, parseAbiItem } from 'viem'
 import {
@@ -55,6 +56,7 @@ import {
   buildMigrationOperation,
   migrationFacadeOf,
   offboardStarted,
+  hubPricedScIds,
   spokeStepsBlock,
   stepsOfSpoke,
   unindexedRelaysReason,
@@ -115,6 +117,7 @@ export class LiveDriver implements MigrationPlanDriver {
   readonly #spokeInputs = new Map<CentrifugeId, Promise<MigrationSpokeInputs>>()
   #hubInputs: Promise<MigrationHubInputs> | null = null
   readonly #ceilings = new Map<CentrifugeId, Promise<BatchCeiling>>()
+  readonly #priced = new Map<string, Promise<boolean>>()
 
   constructor(
     private readonly root: Centrifuge,
@@ -379,14 +382,12 @@ export class LiveDriver implements MigrationPlanDriver {
           this.client(this.hub),
           this.client(centrifugeId),
         ])
-        const configured = hubCtx.gasService
-          ? ((await hubClient.readContract({
-              address: hubCtx.gasService,
-              abi: hubCtx.contractAbis.GasService,
-              functionName: 'maxBatchGasLimit',
-              args: [centrifugeId],
-            } as any)) as bigint)
-          : 0n
+        const configured = await hubClient.readContract({
+          address: await resolveGasService(hubClient, hubCtx),
+          abi: ABIS_V3_3.GasService,
+          functionName: 'maxBatchGasLimit',
+          args: [centrifugeId],
+        })
         const block = await client.getBlock()
         const { blockGasLimit, smallBlockGasLimit } = blockGasLimits(this.facade(centrifugeId).chainId, block.gasLimit)
         let adapterCap = 0n
@@ -419,6 +420,28 @@ export class LiveDriver implements MigrationPlanDriver {
       total += await firstValueFrom(this.root._estimate(executeOn, destination, [messageV3_3(message, this.poolId)]))
     }
     return total
+  }
+
+  async quoteBatch(executeOn: CentrifugeId, destination: CentrifugeId, messages: MessageV3_3[]) {
+    return firstValueFrom(this.root._estimate(executeOn, destination, messages))
+  }
+
+  async pricedClasses(scIds: readonly string[]) {
+    const priced = await Promise.all(
+      scIds.map((scId) => {
+        let read = this.#priced.get(scId)
+        if (!read) {
+          read = this.client(this.hub).then(
+            async (client) => (await hubPricedScIds(this.root, client, this.poolId, [scId])).length === 1
+          )
+          // A failed read is not kept, so the next window of the plan reads the class again.
+          read.catch(() => this.#priced.delete(scId))
+          this.#priced.set(scId, read)
+        }
+        return read
+      })
+    )
+    return scIds.filter((_, index) => priced[index])
   }
 
   async hubTransactionGasLimit() {

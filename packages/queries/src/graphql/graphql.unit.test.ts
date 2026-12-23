@@ -20,13 +20,13 @@ describe("SDK query catalogue", () => {
     }
   });
 
-  it("covers all 44 catalogue entries", () => {
+  it("covers all 49 catalogue entries", () => {
     // One entry per read the SDK makes. `closedInvestments` and
     // `closedRedemptions` each issue two documents (epoch and per-investor), so
     // they count twice; `Centrifuge._deployments` reads two collections in one
     // document and counts once. A new entry changes this count and gets a
     // resolver and a capability row.
-    expect(entryNames).toHaveLength(44);
+    expect(entryNames).toHaveLength(49);
   });
 
   it("rejects unknown params on every entry (.strict())", () => {
@@ -274,6 +274,22 @@ describe("api-v3 adapter", () => {
     ).toEqual(["0xown"]);
   });
 
+  it("pages a pool's cross-chain messages newest first on the public API", async () => {
+    const exec = vi.fn().mockResolvedValue({
+      crosschainPayloads: { totalCount: 0, pageInfo: {}, nodes: [] },
+    });
+
+    await PUBLIC_API_RESOLVERS.crosschainMessages!(
+      exec,
+      { filter: { poolId: "1" }, include: {}, limit: 10 } as any,
+      { entry: "crosschainMessages", dimensionCap: 1000 },
+    );
+
+    expect(exec.mock.calls[0]![0] as string).toContain(
+      "orderBy: [CREATED_AT_DESC, PRIMARY_KEY_DESC]",
+    );
+  });
+
   it("selects createdAtBlock on both on/off-ramp manager documents", async () => {
     expect(apiV3Document("onOffRampManagers", {})).toContain("createdAtBlock");
 
@@ -422,6 +438,54 @@ describe("public-api adapter", () => {
     expect(document).not.toContain("items");
   });
 
+  it("poolManagersByAddress reads one address's rows across every pool by its lowercase address", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      poolManagers: {
+        pageInfo: { hasNextPage: false, endCursor: null },
+        nodes: [
+          {
+            isHubManager: true,
+            isBalancesheetManager: false,
+            crosschainInProgress: "CAN_NOT_MANAGE",
+            address: "0x00000000000000000000000000000000000000aa",
+            centrifugeId: "1",
+            poolId: "281474976710657",
+          },
+        ],
+      },
+    });
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+    const rows = await query("poolManagersByAddress", {
+      address: "0x00000000000000000000000000000000000000AA",
+    });
+    const [document, variables] = execute.mock.calls[0]!;
+    expect(document).toContain("condition: { address: $address }");
+    expect(document).not.toContain("poolId: $poolId");
+    expect(variables).toMatchObject({
+      address: "0x00000000000000000000000000000000000000aa",
+    });
+    expect(rows).toEqual([
+      expect.objectContaining({
+        poolId: "281474976710657",
+        crosschainInProgress: "CanNotManage",
+      }),
+    ]);
+  });
+
+  it("poolManagersByAddress refuses anything but a 20-byte address", () => {
+    for (const bad of [
+      "",
+      "0x12",
+      "0xzz00000000000000000000000000000000000000",
+    ]) {
+      expect(
+        sdkCatalogue.poolManagersByAddress.params.safeParse({ address: bad })
+          .success,
+        `accepted ${JSON.stringify(bad)}`,
+      ).toBe(false);
+    }
+  });
+
   it("investorTransactions builds filter/orderBy (never condition), and only when given", async () => {
     const execute = vi.fn().mockResolvedValue({
       investorTransactions: { nodes: [], totalCount: 0 },
@@ -469,6 +533,109 @@ describe("public-api adapter", () => {
     expect(Object.keys(bareFilter).sort()).toEqual(["account", "poolId"]);
   });
 
+  it("tokenTransactions reads every holder of a share class in one request, with the types as one server-side in", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      investorTransactions: {
+        nodes: [
+          {
+            type: "TRANSFER_OUT",
+            account: "0x51fc000000000000000000000000000000c44c",
+            fromAccount: "0x51fc000000000000000000000000000000c44c",
+            toAccount: null,
+            fromCentrifugeId: 1,
+            toCentrifugeId: 1,
+            holderKind: "INVESTOR",
+            centrifugeId: 1,
+            epochIndex: null,
+            tokenAmount: "22727272727272727272",
+            tokenPrice: null,
+            currencyAmount: null,
+            createdAt: "2026-12-01T10:00:00Z",
+            createdAtTxHash: "0xa910",
+            createdAtLogIndex: 106,
+            token: { name: "Token", symbol: "TKN", decimals: 18 },
+            currencyAsset: null,
+          },
+        ],
+        totalCount: 1,
+      },
+    });
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+    const page = await query("tokenTransactions", {
+      poolId: "1",
+      tokenId: "0x00010000000000010001000000000001",
+      types: ["TRANSFER_IN", "TRANSFER_OUT"],
+      limit: 50,
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    const [document, variables] = execute.mock.calls[0]!;
+    expect(document as string).toContain(
+      "orderBy: [CREATED_AT_DESC, PRIMARY_KEY_DESC]",
+    );
+    expect((variables as any).filter).toEqual({
+      poolId: { equalTo: "1" },
+      tokenId: { equalTo: "0x00010000000000010001000000000001" },
+      type: { in: ["TRANSFER_IN", "TRANSFER_OUT"] },
+    });
+    expect(page).toEqual({
+      items: [
+        {
+          type: "TRANSFER_OUT",
+          account: "0x51fc000000000000000000000000000000c44c",
+          fromAccount: "0x51fc000000000000000000000000000000c44c",
+          toAccount: null,
+          fromCentrifugeId: "1",
+          toCentrifugeId: "1",
+          holderKind: "INVESTOR",
+          centrifugeId: "1",
+          epochIndex: null,
+          tokenAmount: "22727272727272727272",
+          tokenPrice: null,
+          currencyAmount: null,
+          currencyAsset: null,
+          token: { name: "Token", symbol: "TKN", decimals: "18" },
+          txHash: "0xa910",
+          logIndex: 106,
+          createdAt: "2026-12-01T10:00:00Z",
+        },
+      ],
+      totalCount: 1,
+    });
+  });
+
+  it("tokenTransactions leaves the type out of the filter when no types are given, and refuses an empty list", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      investorTransactions: { nodes: [], totalCount: 0 },
+    });
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+    await query("tokenTransactions", {
+      poolId: "1",
+      tokenId: "0x00010000000000010001000000000001",
+    });
+    expect(
+      Object.keys((execute.mock.calls[0]![1] as any).filter).sort(),
+    ).toEqual(["poolId", "tokenId"]);
+    await expect(
+      query("tokenTransactions", {
+        poolId: "1",
+        tokenId: "0x00010000000000010001000000000001",
+        types: [],
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("tokenTransactions is refused on api-v3, which has no sender, receiver or holder kind", async () => {
+    const execute = vi.fn();
+    const query = createGraphqlQueries({ execute, target: "api-v3" });
+    await expect(
+      query("tokenTransactions", {
+        poolId: "1",
+        tokenId: "0x00010000000000010001000000000001",
+      }),
+    ).rejects.toThrow(/api-v3/);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("investorTransactions' createdAt range is refused on api-v3 rather than silently dropped", async () => {
     const execute = vi.fn();
     const query = createGraphqlQueries({ execute, target: "api-v3" });
@@ -479,6 +646,93 @@ describe("public-api adapter", () => {
         createdAtAfter: "2026-01-01T00:00:00Z",
         limit: 10,
         offset: 0,
+      }),
+    ).rejects.toThrow(/api-v3/);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("sharePricesReport reads one page at offset on public-api, bounded inclusively by from and to", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue({ tokenInstanceSnapshots: { nodes: [] } });
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+    await query("sharePricesReport", {
+      tokenIds: ["0x00010000000000010001000000000001"],
+      offset: 1000,
+      from: "2025-08-01T00:00:00.000Z",
+      to: "2025-08-31T00:00:00.000Z",
+    });
+    const document = execute.mock.calls[0]![0] as string;
+    const variables = execute.mock.calls[0]![1] as any;
+    expect(document).toContain("offset: $offset");
+    // Every network of a day shares one timestamp: without the key as a
+    // tiebreak, consecutive pages could repeat one row and skip another.
+    expect(document).toContain("orderBy: [TIMESTAMP_DESC, PRIMARY_KEY_ASC]");
+    expect(variables).toEqual({
+      filter: {
+        tokenId: { in: ["0x00010000000000010001000000000001"] },
+        timestamp: {
+          greaterThanOrEqualTo: "2025-08-01T00:00:00.000Z",
+          lessThanOrEqualTo: "2025-08-31T00:00:00.000Z",
+        },
+      },
+      first: 1000,
+      offset: 1000,
+    });
+
+    execute.mockClear();
+    await query("sharePricesReport", {
+      tokenIds: ["0x00010000000000010001000000000001"],
+    });
+    expect(execute.mock.calls[0]![1]).toEqual({
+      filter: { tokenId: { in: ["0x00010000000000010001000000000001"] } },
+      first: 1000,
+      offset: 0,
+    });
+  });
+
+  it.each(["public-api", "api-v3"] as const)(
+    "sharePricesReport refuses a from after to on %s, as the REST endpoint does",
+    async (target) => {
+      const execute = vi.fn();
+      const query = createGraphqlQueries({ execute, target });
+      await expect(
+        query("sharePricesReport", {
+          tokenIds: ["0x00010000000000010001000000000001"],
+          from: "2025-09-01T00:00:00.000Z",
+          to: "2025-08-31T00:00:00.000Z",
+        }),
+      ).rejects.toThrow(/from must not be after to/);
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it("sharePricesReport pages on api-v3 and refuses from/to there", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue({ tokenInstanceSnapshots: { items: [] } });
+    const query = createGraphqlQueries({ execute, target: "api-v3" });
+    await query("sharePricesReport", {
+      tokenIds: ["0x00010000000000010001000000000001"],
+      offset: 1000,
+    });
+    const document = execute.mock.calls[0]![0] as string;
+    expect(document).toContain("limit: $limit");
+    expect(document).toContain("offset: $offset");
+    expect(execute.mock.calls[0]![1]).toEqual({
+      filter: {
+        tokenId_in: ["0x00010000000000010001000000000001"],
+        trigger_ends_with: "NewPeriod",
+      },
+      limit: 1000,
+      offset: 1000,
+    });
+
+    execute.mockClear();
+    await expect(
+      query("sharePricesReport", {
+        tokenIds: ["0x00010000000000010001000000000001"],
+        to: "2025-08-31T00:00:00.000Z",
       }),
     ).rejects.toThrow(/api-v3/);
     expect(execute).not.toHaveBeenCalled();
@@ -960,12 +1214,12 @@ describe("public-api adapter", () => {
       poolId: POOL_ID,
       centrifugeId: "2",
       targetAddress: "0xe587b9dc2659d8742447044d964ea3ae72f4a9ad",
-      decodedPayload: {
+      decodedPayload: JSON.stringify({
         kind: "Issue",
         scId: TOKEN_ID,
         account: "0x1111111111111111111111111111111111111111",
         shares: "7",
-      },
+      }),
       tokenId: TOKEN_ID,
       account: "0x1111111111111111111111111111111111111111",
       shares: "7",
@@ -1035,7 +1289,7 @@ describe("public-api adapter", () => {
           nodes: [
             callNode(),
             callNode({
-              decodedPayload: { kind: "Revoke" },
+              decodedPayload: JSON.stringify({ kind: "Revoke" }),
               crosschainMessage: { status: "EXECUTED" },
               shares: 3,
             }),
@@ -1073,7 +1327,9 @@ describe("public-api adapter", () => {
       const execute = vi.fn().mockResolvedValue({
         managerCalls: {
           pageInfo: { hasNextPage: false, endCursor: null },
-          nodes: [callNode({ decodedPayload: { kind: "Burn" } })],
+          nodes: [
+            callNode({ decodedPayload: JSON.stringify({ kind: "Burn" }) }),
+          ],
         },
       });
       const query = createGraphqlQueries({ execute, target: "public-api" });
@@ -1081,6 +1337,38 @@ describe("public-api adapter", () => {
       await expect(
         query("shareManagerCalls", { tokenId: TOKEN_ID }),
       ).rejects.toThrow('share manager call kind "Burn"');
+    });
+
+    it("shareManagerCalls reads a decoded payload that arrives already parsed", async () => {
+      const execute = vi.fn().mockResolvedValue({
+        managerCalls: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [callNode({ decodedPayload: { kind: "Revoke" } })],
+        },
+      });
+      const query = createGraphqlQueries({ execute, target: "public-api" });
+
+      const rows = (await query("shareManagerCalls", {
+        tokenId: TOKEN_ID,
+      })) as any[];
+
+      expect(rows[0].kind).toBe("Revoke");
+    });
+
+    it("shareManagerCalls says so when the decoded payload is not JSON", async () => {
+      const execute = vi.fn().mockResolvedValue({
+        managerCalls: {
+          pageInfo: { hasNextPage: false, endCursor: null },
+          nodes: [callNode({ decodedPayload: "not json" })],
+        },
+      });
+      const query = createGraphqlQueries({ execute, target: "public-api" });
+
+      await expect(
+        query("shareManagerCalls", { tokenId: TOKEN_ID }),
+      ).rejects.toThrow(
+        'share manager call decodedPayload "not json", which is not JSON',
+      );
     });
 
     it("refuses a page that reports another page but no new cursor, rather than looping", async () => {
@@ -1716,5 +2004,738 @@ describe("sharePriceUpdates", () => {
         tokenPriceComputedAt: null,
       },
     ]);
+  });
+});
+
+describe("holdingEscrowDailySnapshots", () => {
+  const SHARE_CLASS = "0x00040000000000010000000000000001";
+  const ASSET = "20769187434139310514121985316880385";
+  const ESCROW = "0x8acfb448f50481a74062f0b2001ffd7aac114c53";
+  const CHECKSUMMED = "0x8ACFb448F50481a74062F0b2001FFd7aaC114C53";
+
+  const params = (escrowAddress = ESCROW, limit?: number) => ({
+    tokenId: SHARE_CLASS,
+    assetId: ASSET,
+    escrowAddress,
+    ...(limit !== undefined ? { limit } : {}),
+  });
+
+  const answer = (
+    nodes: unknown[],
+    asset: { decimals: unknown } | null = { decimals: 6 },
+  ) => ({
+    holdingEscrow: { asset, snapshots: { nodes } },
+  });
+
+  it("rejects an unknown param, a malformed escrow, a non-canonical asset id and a limit above the ceiling", () => {
+    const schema = sdkCatalogue.holdingEscrowDailySnapshots.params;
+
+    expect(schema.safeParse(params()).success).toBe(true);
+    expect(schema.safeParse(params(CHECKSUMMED, 365)).success).toBe(true);
+    expect(schema.safeParse({ ...params(), days: 30 }).success).toBe(false);
+    expect(schema.safeParse(params("0x1234")).success).toBe(false);
+    expect(schema.safeParse({ ...params(), assetId: "0042" }).success).toBe(
+      false,
+    );
+    expect(schema.safeParse(params(ESCROW, 1001)).success).toBe(false);
+    expect(schema.safeParse(params(ESCROW, 0)).success).toBe(false);
+  });
+
+  it("is refused on api-v3 rather than answered from a document that cannot express it", async () => {
+    const execute = vi.fn();
+    const query = createGraphqlQueries({ execute, target: "api-v3" });
+
+    await expect(
+      query("holdingEscrowDailySnapshots", params()),
+    ).rejects.toThrow(/api-v3/);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("reads the escrow's asset decimals and snapshots relation newest first, limit rows, defaulting to the catalogue ceiling", async () => {
+    const execute = vi.fn().mockResolvedValue(answer([]));
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await query("holdingEscrowDailySnapshots", params());
+    await query("holdingEscrowDailySnapshots", params(ESCROW, 365));
+
+    const document = execute.mock.calls[0]![0] as string;
+    expect(document).toContain(
+      "holdingEscrow(tokenId: $tokenId, assetId: $assetId, escrowAddress: $escrowAddress)",
+    );
+    expect(document).toContain("asset { decimals }");
+    expect(document).toContain(
+      "snapshots(first: $first, orderBy: PRIMARY_KEY_DESC)",
+    );
+    expect(document).toMatch(/nodes \{\s*timestamp assetAmount\s*\}/);
+    expect(execute.mock.calls[0]![1]).toEqual({
+      tokenId: SHARE_CLASS,
+      assetId: ASSET,
+      escrowAddress: ESCROW,
+      first: 1000,
+    });
+    expect(execute.mock.calls[1]![1]).toMatchObject({ first: 365 });
+  });
+
+  it("asks for a checksummed escrow lowercase, as chain_v1 stores it", async () => {
+    const execute = vi.fn().mockResolvedValue(answer([]));
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await query("holdingEscrowDailySnapshots", params(CHECKSUMMED));
+
+    expect(execute.mock.calls[0]![1]).toMatchObject({ escrowAddress: ESCROW });
+  });
+
+  it("returns the asset's decimals and the rows in the order the relation gave them, with only timestamp and amount", async () => {
+    const execute = vi.fn().mockResolvedValue(
+      answer(
+        [
+          {
+            timestamp: "2026-12-12T00:00:00.000000+00:00",
+            assetAmount: "980004",
+          },
+          {
+            timestamp: "2026-12-11T00:00:00.000000+00:00",
+            assetAmount: "1000000",
+          },
+        ],
+        { decimals: 18 },
+      ),
+    );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    expect(await query("holdingEscrowDailySnapshots", params())).toEqual({
+      assetDecimals: 18,
+      snapshots: [
+        {
+          timestamp: "2026-12-12T00:00:00.000000+00:00",
+          assetAmount: "980004",
+        },
+        {
+          timestamp: "2026-12-11T00:00:00.000000+00:00",
+          assetAmount: "1000000",
+        },
+      ],
+    });
+  });
+
+  it("answers null for an escrow the indexer does not know", async () => {
+    const execute = vi.fn().mockResolvedValue({ holdingEscrow: null });
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    expect(await query("holdingEscrowDailySnapshots", params())).toBeNull();
+  });
+
+  it("answers null decimals, not a guess, when the indexer has no row for the asset", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue(
+        answer(
+          [{ timestamp: "2026-12-12T00:00:00.000000+00:00", assetAmount: "1" }],
+          null,
+        ),
+      );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    expect(await query("holdingEscrowDailySnapshots", params())).toMatchObject({
+      assetDecimals: null,
+    });
+  });
+
+  it("keeps a null amount null rather than the string 'null'", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue(
+        answer([
+          { timestamp: "2026-12-12T00:00:00.000000+00:00", assetAmount: null },
+        ]),
+      );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    expect(await query("holdingEscrowDailySnapshots", params())).toEqual({
+      assetDecimals: 6,
+      snapshots: [
+        { timestamp: "2026-12-12T00:00:00.000000+00:00", assetAmount: null },
+      ],
+    });
+  });
+});
+describe("onchainPmExecutions", () => {
+  const POOL_ID = "281474976710657";
+  const TX = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
+
+  function execution(
+    kind: string,
+    createdAt: string,
+    logIndex: number,
+    tx = TX(1),
+  ) {
+    return {
+      kind,
+      centrifugeId: 1,
+      strategistAddress: "0x00000000000000000000000000000000000000aa",
+      scriptHash: `0x${"ab".repeat(32)}`,
+      createdAt,
+      createdAtTxHash: tx,
+      logIndex: String(logIndex),
+    };
+  }
+
+  function page(
+    nodes: unknown[],
+    endCursor: string | null,
+    hasNextPage = false,
+  ) {
+    return {
+      onchainPmExecutions: { pageInfo: { hasNextPage, endCursor }, nodes },
+    };
+  }
+
+  it("filters on the pool and orders newest first with the primary key as tie-break, so paging is stable", async () => {
+    const execute = vi.fn().mockResolvedValue(page([], null));
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await query("onchainPmExecutions", { poolId: POOL_ID, limit: 20 });
+
+    const document = execute.mock.calls[0]![0] as string;
+    expect(document).toContain("filter: { poolId: { equalTo: $poolId } }");
+    expect(document).toContain("orderBy: [CREATED_AT_DESC, PRIMARY_KEY_DESC]");
+    expect(document).toContain("$poolId: BigFloat!");
+    expect(execute.mock.calls[0]![1]).toEqual({
+      poolId: POOL_ID,
+      first: 20,
+      after: null,
+    });
+  });
+
+  it("leaves out callback runs and types the network and log index", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue(
+        page(
+          [
+            execution("SCRIPT", "2026-12-02T10:00:00+00:00", 3, TX(2)),
+            execution("CALLBACK", "2026-12-02T10:00:00+00:00", 2, TX(2)),
+            execution("SCRIPT", "2026-12-01T10:00:00+00:00", 7),
+          ],
+          "c1",
+        ),
+      );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    const rows = await query("onchainPmExecutions", { poolId: POOL_ID });
+
+    expect(rows).toEqual([
+      {
+        centrifugeId: "1",
+        strategistAddress: "0x00000000000000000000000000000000000000aa",
+        scriptHash: `0x${"ab".repeat(32)}`,
+        createdAt: "2026-12-02T10:00:00+00:00",
+        createdAtTxHash: TX(2),
+        logIndex: 3,
+      },
+      {
+        centrifugeId: "1",
+        strategistAddress: "0x00000000000000000000000000000000000000aa",
+        scriptHash: `0x${"ab".repeat(32)}`,
+        createdAt: "2026-12-01T10:00:00+00:00",
+        createdAtTxHash: TX(1),
+        logIndex: 7,
+      },
+    ]);
+  });
+
+  it("reads on past callbacks until limit script runs are collected, and no further", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce(
+        page(
+          [
+            execution("CALLBACK", "2026-12-03T00:00:00+00:00", 2),
+            execution("SCRIPT", "2026-12-03T00:00:00+00:00", 1),
+          ],
+          "c1",
+          true,
+        ),
+      )
+      .mockResolvedValueOnce(
+        page(
+          [
+            execution("SCRIPT", "2026-12-02T00:00:00+00:00", 1, TX(2)),
+            execution("SCRIPT", "2026-12-01T00:00:00+00:00", 1, TX(3)),
+          ],
+          "c2",
+          true,
+        ),
+      )
+      .mockRejectedValue(new Error("read past the limit"));
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    const rows = (await query("onchainPmExecutions", {
+      poolId: POOL_ID,
+      limit: 2,
+    })) as any[];
+
+    expect(rows.map((row) => row.createdAtTxHash)).toEqual([TX(1), TX(2)]);
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1]![1]).toEqual({
+      poolId: POOL_ID,
+      first: 2,
+      after: "c1",
+    });
+  });
+
+  it("returns fewer than limit when the log ends", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue(
+        page([execution("CALLBACK", "2026-12-03T00:00:00+00:00", 2)], null),
+      );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    expect(
+      await query("onchainPmExecutions", { poolId: POOL_ID, limit: 5 }),
+    ).toEqual([]);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a kind it does not know rather than counting it as a script run", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValue(
+        page([execution("FLASH_LOAN", "2026-12-03T00:00:00+00:00", 2)], null),
+      );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await expect(
+      query("onchainPmExecutions", { poolId: POOL_ID }),
+    ).rejects.toThrow('kind "FLASH_LOAN"');
+  });
+
+  it("refuses a page that reports another page but no new cursor, rather than looping", async () => {
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce(page([], "same", true))
+      .mockResolvedValueOnce(page([], "same", true))
+      .mockRejectedValue(new Error("read past the guard"));
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await expect(
+      query("onchainPmExecutions", { poolId: POOL_ID }),
+    ).rejects.toThrow("no new cursor");
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a non-canonical pool id, an unknown key and a limit past the page ceiling", () => {
+    const { params } = sdkCatalogue.onchainPmExecutions;
+    expect(params.safeParse({ poolId: "007" }).success).toBe(false);
+    expect(params.safeParse({ poolId: POOL_ID, first: 10 }).success).toBe(
+      false,
+    );
+    expect(params.safeParse({ poolId: POOL_ID, limit: 1001 }).success).toBe(
+      false,
+    );
+    expect(params.parse({ poolId: POOL_ID })).toEqual({
+      poolId: POOL_ID,
+      limit: 1000,
+    });
+  });
+
+  it("is refused on api-v3, which never had the table", async () => {
+    const execute = vi.fn();
+    const query = createGraphqlQueries({ execute, target: "api-v3" });
+
+    await expect(
+      query("onchainPmExecutions", { poolId: POOL_ID }),
+    ).rejects.toThrow("api-v3");
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("poolSummaries", () => {
+  const TOKEN = "0x00010000000000010001000000000001";
+  const OTHER_TOKEN = "0x00010000000000020001000000000001";
+  const connection = (nodes: unknown[]) => ({
+    totalCount: nodes.length,
+    pageInfo: { hasNextPage: false, endCursor: null },
+    nodes,
+  });
+  // A connection cut after its first `held` rows, as the document returns it.
+  const cut = (nodes: any[], held: number) => ({
+    totalCount: nodes.length,
+    pageInfo: { hasNextPage: true, endCursor: String(nodes[held - 1].key) },
+    nodes: nodes.slice(0, held),
+  });
+  // A cursor page: the rows after the keyed row, as a primary-key cursor reads them.
+  const after = (rows: any[], cursor: string | null, first: number) => {
+    const rest = rows.filter(
+      (row) => cursor === null || row.key > Number(cursor),
+    );
+    const nodes = rest.slice(0, first);
+    return {
+      totalCount: rows.length,
+      pageInfo: {
+        hasNextPage: rest.length > first,
+        endCursor: nodes.length ? String(nodes[nodes.length - 1].key) : null,
+      },
+      nodes,
+    };
+  };
+
+  function token(id: string) {
+    return {
+      id,
+      name: "Token",
+      symbol: "TKN",
+      decimals: 18,
+      tokenPrice: "1000000000000000000",
+      tokenPriceComputedAt: "2026-12-01T00:00:00.000000+00:00",
+      tokenInstances: connection([
+        { centrifugeId: 1, totalIssuance: "5000000000000000000" },
+      ]),
+      vaults: connection([
+        {
+          assetId: "5192296858534827628530496329220097",
+          centrifugeId: 1,
+          status: "LINKED",
+        },
+      ]),
+      epochOutstandingInvests: connection([
+        {
+          assetId: "5192296858534827628530496329220097",
+          pendingAssetsAmount: "1000000",
+          asset: { decimals: 6 },
+        },
+      ]),
+      epochOutstandingRedeems: connection([]),
+      epochInvestOrders: connection([]),
+      epochRedeemOrders: connection([]),
+    };
+  }
+
+  function indexer(tokens: unknown[], pendingInvestOrders: unknown[] = []) {
+    return {
+      pools: connection([
+        {
+          id: "281474976710657",
+          centrifugeId: 1,
+          decimals: 18,
+          currency: "840",
+          currencyAsset: {
+            name: "United States Dollar",
+            symbol: "USD",
+            decimals: 18,
+          },
+          tokens: connection(tokens),
+        },
+      ]),
+      pendingInvestOrders: connection(pendingInvestOrders),
+      pendingRedeemOrders: connection([]),
+      holdingEscrows: connection([
+        {
+          tokenId: TOKEN,
+          assetId: "5192296858534827628530496329220097",
+          assetPrice: "1000000000000000000",
+          escrow: { protocolVersion: "3.3" },
+          holding: { assetId: "5192296858534827628530496329220097" },
+          asset: { decimals: 6 },
+        },
+      ]),
+    };
+  }
+
+  it("reads every pool, its share classes and their orders in one request, grouping the token-less tables by token", async () => {
+    const execute = vi.fn().mockResolvedValue(
+      indexer(
+        [token(TOKEN), token(OTHER_TOKEN)],
+        [
+          {
+            tokenId: TOKEN,
+            assetId: "5192296858534827628530496329220097",
+            queuedAssetsAmount: "7",
+          },
+          {
+            tokenId: OTHER_TOKEN,
+            assetId: "5192296858534827628530496329220097",
+            queuedAssetsAmount: "9",
+          },
+        ],
+      ),
+    );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    const rows = (await query("poolSummaries", { orderTotals: true })) as any[];
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: "281474976710657",
+      centrifugeId: "1",
+      decimals: 18,
+      currency: "840",
+      currencyAsset: {
+        name: "United States Dollar",
+        symbol: "USD",
+        decimals: 18,
+      },
+    });
+    const [first, second] = rows[0].tokens;
+    expect(first.instances).toEqual([
+      { centrifugeId: "1", totalIssuance: "5000000000000000000" },
+    ]);
+    expect(first.orders.vaults).toEqual([
+      {
+        assetId: "5192296858534827628530496329220097",
+        centrifugeId: "1",
+        status: "Linked",
+      },
+    ]);
+    expect(first.orders.epochOutstandingInvests[0].assetDecimals).toBe(6);
+    expect(first.orders.pendingInvestOrders).toEqual([
+      {
+        assetId: "5192296858534827628530496329220097",
+        queuedAssetsAmount: "7",
+      },
+    ]);
+    expect(second.orders.pendingInvestOrders).toEqual([
+      {
+        assetId: "5192296858534827628530496329220097",
+        queuedAssetsAmount: "9",
+      },
+    ]);
+    expect(first.orders.holdingEscrows).toEqual([
+      {
+        assetId: "5192296858534827628530496329220097",
+        assetPrice: "1000000000000000000",
+        escrowProtocolVersion: "3.3",
+        hasHolding: true,
+        assetDecimals: 6,
+      },
+    ]);
+    expect(second.orders.holdingEscrows).toEqual([]);
+  });
+
+  it("selects no asset on the pending orders, a relation public-api does not have there", async () => {
+    const execute = vi.fn().mockResolvedValue(indexer([token(TOKEN)]));
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await query("poolSummaries", { orderTotals: true });
+
+    const document = execute.mock.calls[0]![0] as string;
+    const pending = document.slice(
+      document.indexOf("pendingInvestOrders("),
+      document.indexOf("pendingRedeemOrders("),
+    );
+    expect(pending).toContain("queuedAssetsAmount");
+    expect(pending).not.toContain("asset {");
+  });
+
+  it("leaves the order collections out of the document unless orderTotals is asked", async () => {
+    const execute = vi.fn().mockResolvedValue({
+      pools: indexer([]).pools,
+    });
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    const rows = (await query("poolSummaries", {})) as any[];
+
+    const document = execute.mock.calls[0]![0] as string;
+    expect(document).not.toContain("epochInvestOrders");
+    expect(document).not.toContain("holdingEscrows");
+    expect(rows[0].tokens).toEqual([]);
+  });
+
+  it("reads an order table past the page by cursor in primary-key order, so a row written mid-read is neither repeated nor skipped", async () => {
+    const approval = (key: number) => ({
+      key,
+      assetId: "5192296858534827628530496329220097",
+      approvedAt: "2026-12-01T00:00:00.000000+00:00",
+      issuedAt: null,
+      approvedAssetsAmount: String(key),
+      asset: { decimals: 6 },
+    });
+    const approvals = [approval(10), approval(20), approval(30)];
+    const first = indexer([
+      { ...token(TOKEN), epochInvestOrders: cut(approvals, 1) },
+    ]);
+    const execute = vi.fn(async (document: string, variables: any) => {
+      if (document.includes("pools(")) {
+        return first;
+      }
+      if (document.includes("epochInvestOrders(")) {
+        expect(variables.tokenId).toBe(TOKEN);
+        const page = after(approvals, variables.after, variables.first);
+        // A row with a lower key lands after the first page: an offset would read a row twice.
+        if (variables.after === "10" && approvals.length === 3) {
+          approvals.unshift(approval(5));
+        }
+        return { token: { epochInvestOrders: page } };
+      }
+      throw new Error(`unexpected document ${document}`);
+    });
+    const query = createGraphqlQueries({
+      execute,
+      target: "public-api",
+      dimensionCap: 1,
+    });
+
+    const rows = (await query("poolSummaries", { orderTotals: true })) as any[];
+
+    const followUps = execute.mock.calls.slice(1).map(([document]) => document);
+    expect(
+      followUps.every((document) => document.includes("after: $after")),
+    ).toBe(true);
+    expect(followUps.some((document) => document.includes("offset"))).toBe(
+      false,
+    );
+    expect(
+      rows[0].tokens[0].orders.epochInvestOrders.map(
+        (row: any) => row.approvedAssetsAmount,
+      ),
+    ).toEqual(["10", "20", "30"]);
+  });
+
+  it("reads a share class's vaults past the cap through its token, rather than failing every pool", async () => {
+    const vault = (key: number) => ({
+      key,
+      assetId: "5192296858534827628530496329220097",
+      centrifugeId: key,
+      status: "LINKED",
+    });
+    const vaults = [vault(1), vault(2)];
+    const first = indexer([{ ...token(TOKEN), vaults: cut(vaults, 1) }]);
+    const execute = vi.fn(async (document: string, variables: any) =>
+      document.includes("pools(")
+        ? first
+        : {
+            token: { vaults: after(vaults, variables.after, variables.first) },
+          },
+    );
+    const query = createGraphqlQueries({
+      execute,
+      target: "public-api",
+      dimensionCap: 1,
+    });
+
+    const rows = (await query("poolSummaries", { orderTotals: true })) as any[];
+
+    expect(
+      rows[0].tokens[0].orders.vaults.map((row: any) => row.centrifugeId),
+    ).toEqual(["1", "2"]);
+  });
+
+  it("reads pools past the page by cursor with their share classes", async () => {
+    const one = indexer([token(TOKEN)]);
+    const pool = one.pools.nodes[0]!;
+    const execute = vi.fn(async (_document: string, variables: any) =>
+      variables.after === null
+        ? {
+            ...one,
+            pools: {
+              totalCount: 2,
+              pageInfo: { hasNextPage: true, endCursor: "p1" },
+              nodes: [pool],
+            },
+          }
+        : {
+            pools: {
+              totalCount: 2,
+              pageInfo: { hasNextPage: false, endCursor: "p2" },
+              nodes: [{ ...pool, id: "281474976710658" }],
+            },
+          },
+    );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    const rows = (await query("poolSummaries", { orderTotals: true })) as any[];
+
+    expect(rows.map((row) => row.id)).toEqual([
+      "281474976710657",
+      "281474976710658",
+    ]);
+    expect(execute.mock.calls[1]![0]).not.toContain("holdingEscrows");
+  });
+
+  it("reads on past the cap at most four connections at a time", async () => {
+    const pools = Array.from({ length: 6 }, (_, i) => {
+      const id = `0x000100000000000${i + 1}0001000000000001`;
+      const rows = [
+        { key: 1, centrifugeId: 1, totalIssuance: "1" },
+        { key: 2, centrifugeId: 2, totalIssuance: "2" },
+      ];
+      return {
+        id,
+        rows,
+        token: { ...token(id), tokenInstances: cut(rows, 1) },
+      };
+    });
+    const document = indexer([]);
+    document.pools = connection(
+      pools.map((p, i) => ({
+        ...document.pools.nodes[0]!,
+        id: String(281474976710657 + i),
+        tokens: connection([p.token]),
+      })),
+    ) as any;
+    let inFlight = 0;
+    let most = 0;
+    const execute = vi.fn(async (query: string, variables: any) => {
+      if (query.includes("pools(")) {
+        return document;
+      }
+      inFlight++;
+      most = Math.max(most, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      inFlight--;
+      const held = pools.find((p) => p.id === variables.tokenId)!;
+      return {
+        token: {
+          tokenInstances: after(held.rows, variables.after, variables.first),
+        },
+      };
+    });
+    const query = createGraphqlQueries({
+      execute,
+      target: "public-api",
+      dimensionCap: 1,
+    });
+
+    await query("poolSummaries", { orderTotals: true });
+
+    expect(most).toBe(4);
+    expect(execute).toHaveBeenCalledTimes(1 + 6 * 2);
+  });
+
+  it("fails when a page claims another but names no new cursor, rather than loop or return a short read", async () => {
+    const first: any = indexer([token(TOKEN)]);
+    first.holdingEscrows = {
+      totalCount: 2,
+      pageInfo: { hasNextPage: true, endCursor: "1" },
+      nodes: first.holdingEscrows.nodes,
+    };
+    const execute = vi.fn(async (document: string) =>
+      document.includes("pools(")
+        ? first
+        : {
+            holdingEscrows: {
+              totalCount: 2,
+              pageInfo: { hasNextPage: true, endCursor: null },
+              nodes: [],
+            },
+          },
+    );
+    const query = createGraphqlQueries({ execute, target: "public-api" });
+
+    await expect(query("poolSummaries", { orderTotals: true })).rejects.toThrow(
+      /another page but no new cursor/,
+    );
+  });
+
+  it("is refused on api-v3, which has none of the relations it reads through", async () => {
+    const execute = vi.fn();
+    const query = createGraphqlQueries({ execute, target: "api-v3" });
+
+    await expect(query("poolSummaries", { orderTotals: true })).rejects.toThrow(
+      "api-v3",
+    );
+    expect(execute).not.toHaveBeenCalled();
   });
 });

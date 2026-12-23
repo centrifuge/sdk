@@ -30,6 +30,8 @@ const OTHER_EXPRESSIONS = new Set([
   'hubCtx.batchRequestManager',
   'spoke',
   'tokenBridge',
+  // The share token's hook, which a hook manager calls with no hub message.
+  'hook',
   // The StdHubPolicyFactory is not the Hub: deploying a policy names no pool.
   'stdHubPolicyFactory',
   // `Pool.migrationBundle` sends to the migration facade's `multicall`, as `migrationStep` does through `built.to`.

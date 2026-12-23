@@ -270,6 +270,24 @@ describe('MigrationRecords', () => {
       restore.restore()
     })
 
+    it('skips the Gateway log sweep once the offboard landed, since the removed managers are the record', async () => {
+      for (const [phase, sweeps] of [
+        [1, true],
+        [2, true],
+        [3, false],
+        [4, false],
+      ] as const) {
+        const { derivation } = fake(phase, { migration: facade })
+        const inventory = sinon.spy(derivation, 'spokeInventory')
+        const restore = sinon
+          .stub(MigrationRecords.prototype, 'restoreOffboarded')
+          .callsFake(async (_derivation, inv) => inv)
+        await restoredSpokeInventory(derivation, POOL, 2, {} as any)
+        restore.restore()
+        expect(inventory.firstCall.args[3], `phase ${phase}`).to.equal(sweeps)
+      }
+    })
+
     it('restores from the freeze on', async () => {
       const { derivation } = fake(2, { migration: facade })
       const inventory = await restoredSpokeInventory(derivation, POOL, 2, {} as any)

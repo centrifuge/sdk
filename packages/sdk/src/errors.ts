@@ -201,6 +201,28 @@ export class BridgeNotEnabledError extends CentrifugeError {
 }
 
 /**
+ * The pool's bridging hook (`HubRegistry.bridgingHook`) is set and is not the
+ * `BridgeCircuitBreaker` the address book names, so the hub runs the pool's
+ * transfers through another contract. A write to the book's breaker would
+ * succeed and change nothing those transfers meet, and its reads say nothing
+ * about them. Raised before anything is signed.
+ */
+export class BridgeHookMismatchError extends CentrifugeError {
+  override name = 'BridgeHookMismatchError'
+  readonly poolId: string
+  /** The pool's bridging hook on the hub chain. */
+  readonly hook: HexString
+  /** The hub chain's `BridgeCircuitBreaker` from the address book. */
+  readonly bridgeCircuitBreaker: HexString
+  constructor(message: string, details: { poolId: string; hook: HexString; bridgeCircuitBreaker: HexString }) {
+    super(message)
+    this.poolId = details.poolId
+    this.hook = details.hook
+    this.bridgeCircuitBreaker = details.bridgeCircuitBreaker
+  }
+}
+
+/**
  * Why an adapter of a `pool.setAdapters` call cannot carry the pool's messages,
  * as the RPC of the chain it is on answers:
  * - `noCode`: no contract at the address;

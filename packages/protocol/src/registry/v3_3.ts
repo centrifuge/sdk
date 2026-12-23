@@ -26,7 +26,6 @@ export const CONTRACT_SCHEMA_V3_3: ContractSchema = {
     "freelyTransferableHook",
     "freezeOnlyHook",
     "fullRestrictionsHook",
-    "gasService",
     "gateway",
     "holdings",
     "hub",
@@ -65,6 +64,7 @@ export const CONTRACT_SCHEMA_V3_3: ContractSchema = {
   optional: [
     "axelarAdapter",
     "chainlinkAdapter",
+    "gasService",
     "hyperlaneAdapter",
     "layerZeroAdapter",
     "stdHubPolicyFactory",

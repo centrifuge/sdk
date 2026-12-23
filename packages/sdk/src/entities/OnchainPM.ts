@@ -244,11 +244,12 @@ export class OnchainPM extends Entity {
    * built exactly like {@link execute}'s argument; the items are ABI-encoded as
    * `execute(...)` calls and batched, so they all succeed or revert together.
    * `value` is the total native value forwarded to the multicall (sum of the
-   * individual workflows' values).
+   * individual workflows' values). Build the items with `batched: true`
+   * (`buildWorkflowExecuteParams`).
    *
    * @example
    * ```typescript
-   * await onchainPM.executeAccountingBatch([
+   * await onchainPM.executeRawBatch([
    *   { commands, state, stateBitmap, callbacks: [], proof },
    *   { commands: c2, state: s2, stateBitmap: b2, callbacks: [], proof: p2 },
    * ])
@@ -329,6 +330,7 @@ export class OnchainPM extends Entity {
             scId: input.scId,
             poolEscrowAddress,
             runtimeValues: input.runtimeValues?.[index],
+            batched: true,
           })
         )
       )

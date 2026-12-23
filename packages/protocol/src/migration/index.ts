@@ -2,6 +2,7 @@ export * from "./types";
 export * from "./constants";
 export * from "./context";
 export * from "./builders";
+export * from "./onboard-messages";
 export * from "./message-id";
 export * from "./events";
 export * from "./gate-state";

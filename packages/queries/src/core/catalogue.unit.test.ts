@@ -485,9 +485,11 @@ describe("query catalogue (core)", () => {
       "poolManagers",
       "whitelistedInvestors",
       "investorTransactions",
+      "unclaimedDeposits",
       "tokenSnapshots",
       "holdingEscrowSnapshots",
       "tokensById",
+      "poolTokens",
       // Tokenizations: the two entries with their own REST routes.
       "blockchains",
       "tokenInstances",
@@ -515,6 +517,8 @@ describe("query catalogue (core)", () => {
       "investorTokens",
       "investorAmounts",
       "investorOrderHistory",
+      "investorMembershipChanges",
+      "membershipChangesSince",
       "poolActivity",
       "poolInvestorTransactions",
       // Orders (redeem reads): the two aggregate entries that serve, and the
@@ -1336,9 +1340,9 @@ describe("query catalogue (core)", () => {
       // merged list would mix two spokes' receivers into one set.
       expect(() => entry.params.parse({ tokenId })).toThrow();
       expect(() => entry.params.parse({ centrifugeId: "11" })).toThrow();
-      // `is_enabled` is a column, not a parameter — the frozen shapes do not
-      // declare it and the SDK does not filter on it, so accepting it here
-      // would let a caller narrow a read that public mode cannot narrow.
+      // `is_enabled` is a column, not a parameter: the SDK does not filter on
+      // it, so accepting it here would let a caller narrow a read that public
+      // mode cannot narrow.
       expect(() =>
         entry.params.parse({ tokenId, centrifugeId: "11", isEnabled: true }),
       ).toThrow();

@@ -110,7 +110,7 @@ describe("rest route table", () => {
     // `MultiAdapter` CONTRACT reads, which a REST read may not do because
     // reads never touch the chain, and `isPoolManager()` /
     // `isBalanceSheetManager()` /
-    // `balanceSheetManagers()` / `balanceSheetManagerStatus()` are entity-side
+    // `spokeManagers()` / `spokeManagerStatus()` are entity-side
     // filters over `poolManagers` itself.
     const owned = (Object.keys(REST_ROUTE_OWNERS) as SdkQueryName[]).filter(
       (name) => REST_ROUTE_OWNERS[name] === "pool-access",
@@ -1687,8 +1687,24 @@ describe("NAV routes", () => {
     await query("sharePricesReport", { tokenIds: [SC_A1] });
 
     expect(calls[0]!.url).toBe(
-      `${BASE_URL}/pools/${POOL_A}/nav/prices?limit=1000&scId=${SC_A1}`,
+      `${BASE_URL}/pools/${POOL_A}/nav/prices?limit=1000&offset=0&scId=${SC_A1}`,
     );
+  });
+
+  it("sends the share prices page's offset and inclusive timestamp bounds", async () => {
+    const { query, calls } = shipped(() => json({ items: [] }));
+
+    await query("sharePricesReport", {
+      tokenIds: [SC_A1],
+      offset: 2000,
+      from: "2025-08-01T00:00:00.000Z",
+      to: "2025-08-31T00:00:00.000Z",
+    });
+
+    const sent = new URL(calls[0]!.url).searchParams;
+    expect(sent.get("offset")).toBe("2000");
+    expect(sent.get("from")).toBe("2025-08-01T00:00:00.000Z");
+    expect(sent.get("to")).toBe("2025-08-31T00:00:00.000Z");
   });
 
   it("asks for the whole pool when the entry names several share classes", async () => {

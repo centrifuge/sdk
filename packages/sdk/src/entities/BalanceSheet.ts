@@ -1,4 +1,4 @@
-import { combineLatest, defer, firstValueFrom, switchMap, throwError } from 'rxjs'
+import { combineLatest, defer, firstValueFrom, switchMap, throwError, type MonoTypeOperatorFunction } from 'rxjs'
 import { encodeFunctionData, type PublicClient } from 'viem'
 import { ABIS_V3_3, builders, SHARE_REVOKE_EXTRA_GAS, STANDARD_ABIS } from '@centrifuge/protocol'
 import type { Centrifuge, SdkProtocolContext } from '../Centrifuge.js'
@@ -17,7 +17,7 @@ import {
 import { repeatOnEvents } from '../utils/rx.js'
 import { spokeAssets } from '../utils/spokeAssets.js'
 import { doTransaction, sendCallsInOrder, wrapTransaction } from '../utils/transaction.js'
-import { AssetId } from '../utils/types.js'
+import { AssetId, type CentrifugeId } from '../utils/types.js'
 import { Entity } from './Entity.js'
 import type { Pool } from './Pool.js'
 import { PoolNetwork } from './PoolNetwork.js'
@@ -122,13 +122,7 @@ export class BalanceSheet extends Entity {
   availableBalance(assetId: AssetId) {
     return this._query(['availableBalance', assetId.toString()], () => {
       if (assetId.centrifugeId !== this.centrifugeId) {
-        return throwError(
-          () =>
-            new Error(
-              `Asset ${assetId.toString()} is on centrifugeId ${assetId.centrifugeId}, not on this balance ` +
-                `sheet's centrifugeId ${this.centrifugeId}`
-            )
-        )
+        return throwError(() => this.#otherNetworkError(assetId.toString(), assetId.centrifugeId))
       }
       return combineLatest([this.network._protocolContext(), this._root.getClient(this.centrifugeId)]).pipe(
         switchMap(([ctx, client]) =>
@@ -169,11 +163,9 @@ export class BalanceSheet extends Entity {
     client: PublicClient,
     asset: { address: HexString; tokenId: bigint; decimals: number }
   ) {
-    const balanceSheet = balanceSheetAddress(ctx)
-    const assetAddress = asset.address.toLowerCase()
     const read$ = defer(async () => {
       const amount = await client.readContract({
-        address: balanceSheet,
+        address: balanceSheetAddress(ctx),
         abi: balanceSheetAbi(ctx),
         functionName: 'availableBalanceOf',
         args: [this.pool.id.raw, this.shareClass.id.raw, asset.address, asset.tokenId],
@@ -182,32 +174,128 @@ export class BalanceSheet extends Entity {
     })
     if (this._root.config.disableRepeatOnEvents) return read$
     return defer(() => poolEscrowAt(client, ctx, this.pool.id)).pipe(
-      switchMap((escrow) =>
-        read$.pipe(
-          repeatOnEvents(
-            this._root,
-            {
-              // The balance events come from BalanceSheet (v3.2) or Spoke (v3.3), which
-              // `balanceSheetAddress` names; the reserve events come from the escrow. The escrow
-              // emits its own `Deposit` and `Withdraw` too, with the same args, so a balance
-              // movement matches on both addresses. Harmless: both land in the same block and
-              // trigger one extra re-read of the same value.
-              address: [balanceSheet, escrow],
-              eventName: ['NoteDeposit', 'Deposit', 'Withdraw', 'IncreaseReserve', 'DecreaseReserve'],
-              filter: (events) =>
-                events.some(
-                  (event) =>
-                    event.args.poolId === this.pool.id.raw &&
-                    event.args.scId === this.shareClass.id.raw &&
-                    event.args.asset?.toLowerCase() === assetAddress &&
-                    event.args.tokenId === asset.tokenId
-                ),
-            },
-            this.centrifugeId,
-            ctx.protocolVersion
-          )
+      switchMap((escrow) => read$.pipe(this.#repeatOnHoldingEvents(ctx, escrow, asset)))
+    )
+  }
+
+  /**
+   * What the escrow of this balance sheet holds of an asset for the share class, and how much of
+   * it is reserved for approved redemptions not yet claimed: the escrow's `holding`, in the
+   * asset's decimals. `total − reserved` is what the escrow can pay out.
+   *
+   * Reads the escrow {@link escrowAddress} names. A legacy escrow's entry in `balances()` is read
+   * with {@link escrowHoldingOf}. Re-read on the same events as {@link availableBalance}.
+   *
+   * @param assetId - An asset on this balance sheet's network; another network's asset throws.
+   */
+  escrowHolding(assetId: AssetId) {
+    return this._query(['escrowHolding', assetId.toString()], () => {
+      if (assetId.centrifugeId !== this.centrifugeId) {
+        return throwError(() => this.#otherNetworkError(assetId.toString(), assetId.centrifugeId))
+      }
+      return combineLatest([this.network._protocolContext(), this._root.getClient(this.centrifugeId)]).pipe(
+        switchMap(([ctx, client]) =>
+          // The asset and the escrow both resolve in the pool's own version, as `availableBalance` does.
+          defer(async () => {
+            const [{ address, tokenId }, escrow] = await Promise.all([
+              spokeAssets(client, ctx).requireAsset(assetId),
+              poolEscrowAt(client, ctx, this.pool.id),
+            ])
+            const currency = await firstValueFrom(this._root.currency(address, this.centrifugeId, tokenId))
+            return { escrow, asset: { address, tokenId, decimals: currency.decimals } }
+          }).pipe(switchMap(({ escrow, asset }) => this.#escrowHolding(ctx, client, escrow, asset)))
         )
       )
+    })
+  }
+
+  /**
+   * {@link escrowHolding} for one entry of `balances()`, read on the entry's own escrow and asset:
+   * the current escrow or the legacy one a migrated pool can still hold assets in. The entry's
+   * asset address and token id are used as they are, since an asset id may resolve to another
+   * token in the legacy escrow's version.
+   *
+   * A legacy escrow takes no more writes from the pool's version once its network is onboarded,
+   * and its reserve events are not decoded at the pool's version (v3.3 changed their signature),
+   * so a change of its reserve alone does not re-read it.
+   *
+   * @param entry - An entry of `balances()`, or its escrow and asset; an asset on another network
+   *   throws.
+   */
+  escrowHoldingOf(entry: {
+    escrowAddress: HexString
+    asset: { address: HexString; tokenId: bigint; decimals: number; centrifugeId: CentrifugeId }
+  }) {
+    const escrow = entry.escrowAddress.toLowerCase() as HexString
+    const address = entry.asset.address.toLowerCase() as HexString
+    const { tokenId, decimals, centrifugeId } = entry.asset
+    return this._query(['escrowHoldingOf', centrifugeId, escrow, address, tokenId.toString(), decimals], () => {
+      if (centrifugeId !== this.centrifugeId) {
+        return throwError(() => this.#otherNetworkError(address, centrifugeId))
+      }
+      return combineLatest([this.network._protocolContext(), this._root.getClient(this.centrifugeId)]).pipe(
+        switchMap(([ctx, client]) => this.#escrowHolding(ctx, client, escrow, { address, tokenId, decimals }))
+      )
+    })
+  }
+
+  /**
+   * One escrow's `holding` read, re-read on the balance sheet's and the escrow's events. The read
+   * uses the pool context's escrow ABI for any escrow: `holding` has the same signature on v3.2's
+   * `PoolEscrow` and v3.3's `Escrow`.
+   */
+  #escrowHolding(
+    ctx: SdkProtocolContext,
+    client: PublicClient,
+    escrow: HexString,
+    asset: { address: HexString; tokenId: bigint; decimals: number }
+  ) {
+    const read$ = defer(async () => {
+      const [total, reserved] = await client.readContract({
+        address: escrow,
+        abi: ctx.contractAbis.PoolEscrow,
+        functionName: 'holding',
+        args: [this.shareClass.id.raw, asset.address, asset.tokenId],
+      })
+      return { total: new Balance(total, asset.decimals), reserved: new Balance(reserved, asset.decimals) }
+    })
+    return read$.pipe(this.#repeatOnHoldingEvents(ctx, escrow, asset))
+  }
+
+  /** An asset of another network would read another chain's contracts. */
+  #otherNetworkError(asset: string, centrifugeId: CentrifugeId) {
+    return new Error(
+      `Asset ${asset} is on centrifugeId ${centrifugeId}, not on this balance sheet's centrifugeId ${this.centrifugeId}`
+    )
+  }
+
+  /**
+   * The balance events of the balance sheet (v3.2) or Spoke (v3.3) and the escrow's reserve events.
+   * The escrow also emits `Deposit` and `Withdraw` with the same args, so a balance movement
+   * matches on both addresses and re-reads once more in the same block.
+   */
+  #repeatOnHoldingEvents<T>(
+    ctx: SdkProtocolContext,
+    escrow: HexString,
+    asset: { address: HexString; tokenId: bigint }
+  ): MonoTypeOperatorFunction<T> {
+    const assetAddress = asset.address.toLowerCase()
+    return repeatOnEvents(
+      this._root,
+      {
+        address: [balanceSheetAddress(ctx), escrow],
+        eventName: ['NoteDeposit', 'Deposit', 'Withdraw', 'IncreaseReserve', 'DecreaseReserve'],
+        filter: (events) =>
+          events.some(
+            (event) =>
+              event.args.poolId === this.pool.id.raw &&
+              event.args.scId === this.shareClass.id.raw &&
+              event.args.asset?.toLowerCase() === assetAddress &&
+              event.args.tokenId === asset.tokenId
+          ),
+      },
+      this.centrifugeId,
+      ctx.protocolVersion
     )
   }
 
@@ -277,10 +365,7 @@ export class BalanceSheet extends Entity {
   async #readQueue(ctx: SdkProtocolContext, client: PublicClient, assetIds: AssetId[]) {
     for (const assetId of assetIds) {
       if (assetId.centrifugeId !== this.centrifugeId) {
-        throw new Error(
-          `Asset ${assetId.toString()} is on centrifugeId ${assetId.centrifugeId}, not on this balance ` +
-            `sheet's centrifugeId ${this.centrifugeId}`
-        )
+        throw this.#otherNetworkError(assetId.toString(), assetId.centrifugeId)
       }
     }
     const address = queueAddress(ctx)

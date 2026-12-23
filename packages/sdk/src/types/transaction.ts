@@ -488,8 +488,31 @@ export type BuildOnlyOptions = {
   fromAddress?: HexString
 }
 
+/** Options of `Centrifuge.planTransactions`. */
+export type PlanTransactionsOptions = {
+  /**
+   * The address the write is planned for, read where the write reads its signer (an allowance, a manager check, a
+   * refund address). Defaults to the zero address. Nothing is signed with it.
+   */
+  fromAddress?: HexString
+}
+
+/** One transaction a write would send, in the order `Centrifuge.planTransactions` lists them. */
+export type PlannedTransaction = {
+  /** The title its statuses carry when it is sent, such as "Set pool adapters". */
+  title: string
+  centrifugeId: CentrifugeId
+  chainId: number
+}
+
 export type TransactionContext = {
   isBatching?: boolean
+  /**
+   * Set while `Centrifuge.planTransactions` runs the write. Each send records its title here instead of signing,
+   * and `walletClient` and `signer` throw. A write that builds a transaction of its own inside another builds it
+   * inline while planning, as it does while batching, so that the inner one is planned rather than signed.
+   */
+  plan?: { title: string; centrifugeId: CentrifugeId }[]
   /** Aborts when the transaction's subscriber unsubscribes; long waits inside a transaction stop on it. */
   signal?: AbortSignal
   /**
@@ -586,7 +609,7 @@ export type MessageV3_3 = {
   type: MessageTypeV3_3
   poolId: PoolId
   subtype?: VaultUpdateKind
-  /** The extra gas the message carries; share transfers and hub manager calls. `GasService` adds it to the message's gas. */
+  /** The extra gas the message carries; share transfers, hub manager calls and vault updates. `GasService` adds it to the message's gas. */
   extraGasLimit?: bigint
 }
 

@@ -48,6 +48,7 @@ import { Hash } from 'viem';
 import { Hex } from 'viem';
 import { HoldingSeed } from '@centrifuge/protocol';
 import { HubPhaseName } from '@centrifuge/protocol';
+import type { InvestorTransactionType } from '@centrifuge/queries/core';
 import { isActionAllowed } from '@centrifuge/protocol';
 import { isAllowed } from '@centrifuge/protocol';
 import { isBridgeAllowed } from '@centrifuge/protocol';
@@ -209,6 +210,34 @@ export type AdapterStatus = {
     isEnabled: boolean;
     crosschainInProgress: AdapterProgress;
 };
+
+// @public
+export type AdapterVerification = {
+    adapter: string;
+    messageId?: HexString;
+    stage: AdapterVerificationStage;
+    verifiers: AdapterVerifier[];
+    optionalThreshold?: number;
+    manualExecution?: boolean;
+    explorerUrl?: string;
+    source: 'api' | 'chain' | 'none';
+    error?: string;
+};
+
+// @public
+export type AdapterVerificationStage = 'sent' | 'verifying' | 'verified' | 'executed' | 'failed' | 'unknown';
+
+// @public
+export type AdapterVerifier = {
+    name?: string;
+    address?: HexString;
+    required: boolean;
+    status: AdapterVerifierStatus;
+    verifiedAt?: Date;
+};
+
+// @public
+export type AdapterVerifierStatus = 'pending' | 'verified' | 'failed' | 'unknown';
 
 // @public
 export class AdapterVersionMismatchError extends CentrifugeError {
@@ -486,6 +515,22 @@ export class BalanceSheet extends Entity {
     get centrifugeId(): number;
     deposit(assetId: AssetId, amount: Balance): Transaction;
     escrowAddress(): Query<`0x${string}`>;
+    escrowHolding(assetId: AssetId): Query<    {
+    total: Balance;
+    reserved: Balance;
+    }>;
+    escrowHoldingOf(entry: {
+        escrowAddress: HexString;
+        asset: {
+            address: HexString;
+            tokenId: bigint;
+            decimals: number;
+            centrifugeId: CentrifugeId;
+        };
+    }): Query<    {
+    total: Balance;
+    reserved: Balance;
+    }>;
     issue(to: HexString, amount: Balance, pricePerShare: Price): Transaction;
     // (undocumented)
     network: PoolNetwork;
@@ -511,14 +556,8 @@ export class BalanceSheet extends Entity {
     withdraw(assetId: AssetId, to: HexString, amount: Balance): Transaction;
 }
 
-// @public
-export type BalanceSheetManagerStatus = {
-    address: HexString;
-    centrifugeId: number;
-    type: 'AsyncRequestManager' | 'SyncManager' | 'Custom';
-    isBalancesheetManager: boolean;
-    crosschainInProgress: ManagerProgress;
-};
+// @public @deprecated (undocumented)
+export type BalanceSheetManagerStatus = SpokeManagerStatus;
 
 // @public
 export class Basin extends Entity {
@@ -543,6 +582,21 @@ export class Basin extends Entity {
 }
 
 export { BridgeDestination }
+
+// @public
+export class BridgeHookMismatchError extends CentrifugeError {
+    constructor(message: string, details: {
+        poolId: string;
+        hook: HexString;
+        bridgeCircuitBreaker: HexString;
+    });
+    readonly bridgeCircuitBreaker: HexString;
+    readonly hook: HexString;
+    // (undocumented)
+    name: string;
+    // (undocumented)
+    readonly poolId: string;
+}
 
 // @public
 export type BridgeLimit = {
@@ -612,6 +666,15 @@ export class BridgeNotEnabledError extends CentrifugeError {
 
 export { BridgeSource }
 
+// @public
+export interface BridgeTransfer {
+    amount: Balance;
+    originCentrifugeId: CentrifugeId;
+    receiver: HexString;
+    sender: HexString;
+    targetCentrifugeId: CentrifugeId;
+}
+
 // @public (undocumented)
 export type BuildOnlyOptions = {
     fromAddress?: HexString;
@@ -652,6 +715,7 @@ export function buildWorkflowExecuteParams(options: {
     scId?: HexString;
     poolEscrowAddress?: HexString;
     runtimeValues?: Record<string, HexString>;
+    batched?: boolean;
 }): Promise<{
     commands: HexString[];
     state: HexString[];
@@ -807,6 +871,7 @@ class Centrifuge {
         chainlinkAdapter: `0x${string}` | undefined;
         hyperlaneAdapter: `0x${string}` | undefined;
     }>;
+    adapterVerifications(fromCentrifugeId: CentrifugeId, toCentrifugeId: CentrifugeId, sendTxHash: HexString): Query<AdapterVerification[]>;
     addressBookId(): Query<string>;
     assetCurrency(assetId: AssetId): Query<CurrencyDetails>;
     assets(spokeCentrifugeId: number, hubCentrifugeId?: number): Query<{
@@ -857,11 +922,21 @@ class Centrifuge {
     // (undocumented)
     investor(address: HexString): Query<Investor>;
     layerZeroDeliveries(fromCentrifugeId: CentrifugeId, toCentrifugeId: CentrifugeId, txHash: HexString): Query<LayerZeroDelivery[]>;
+    managerCallTargetKind(poolId: PoolId, centrifugeId: CentrifugeId, target: HexString): Query<ManagerCallTargetKind | null>;
+    migrationGatewaySweepProgress(): Query<readonly MigrationGatewaySweepProgress[]>;
     // (undocumented)
     get permitDisabled(): boolean;
+    planTransactions(tx: Transaction, options?: PlanTransactionsOptions): Promise<PlannedTransaction[]>;
     // (undocumented)
     pool(id: PoolId): Query<Pool>;
     pools(): Query<Pool[]>;
+    pools(options: {
+        filter: PoolsFilter;
+    }): Query<Pool[]>;
+    pools<const I extends PoolsInclude>(options: {
+        include: I;
+        filter?: PoolsFilter;
+    }): Query<PoolWithInclude<I>[]>;
     protocolContext(target: ProtocolContextTarget): Query<SdkProtocolContext>;
     // @deprecated (undocumented)
     _protocolContext(target: ProtocolContextTarget): Query<SdkProtocolContext>;
@@ -3186,11 +3261,37 @@ export type CrosschainMessage = {
 
 // @public
 export type CrosschainMessageDescriptionContext = {
-    pool?: Partial<CrosschainPoolRef>;
+    pool?: Partial<CrosschainPoolRef> & {
+        tokens?: CrosschainMessageTokenLabel[];
+    };
     token?: Partial<CrosschainTokenRef>;
     toBlockchain?: Partial<CrosschainBlockchainRef>;
     tokenDecimals?: number;
+    shareClasses?: Record<string, CrosschainMessageTokenLabel>;
+    assets?: Record<string, {
+        symbol?: string;
+        decimals?: number;
+    }>;
+    networks?: Record<number, string>;
+    poolCurrency?: {
+        symbol?: string;
+        decimals?: number;
+    };
+    managerCallTarget?: ManagerCallTargetKind | null;
+    contracts?: Record<string, string>;
+    at?: number;
 };
+
+// @public
+export type CrosschainMessageField = {
+    key: string;
+    label: string;
+    value: string;
+    copyValue?: string;
+};
+
+// @public
+export function crosschainMessageFields(message: DescribableCrosschainMessage, context?: CrosschainMessageDescriptionContext): CrosschainMessageField[];
 
 // @public
 export type CrosschainMessageIncludes = {
@@ -3232,6 +3333,13 @@ export type CrosschainMessagesPageInfo = {
 // @public
 export type CrosschainMessageStatus = 'Underpaid' | 'InTransit' | 'Delivered' | 'PartiallyFailed' | 'Completed';
 
+// @public
+export type CrosschainMessageTokenLabel = {
+    name?: string;
+    symbol?: string;
+    decimals?: number;
+};
+
 // @public (undocumented)
 export type CrosschainPoolRef = {
     id: string;
@@ -3270,6 +3378,20 @@ export interface DeclaringTemplate {
     // (undocumented)
     variables?: CatalogVariable[];
 }
+
+// @public
+export type DecodedManagerCall = {
+    kind: ManagerCallTargetKind;
+    direction: ManagerCallDirection;
+    action: string;
+    args: Record<string, unknown>;
+};
+
+// @public
+export function decodeManagerCall(kind: ManagerCallTargetKind, payload: HexString, direction?: ManagerCallDirection): DecodedManagerCall | null;
+
+// @public
+export function decodeRestrictionPayload(payload: unknown): RestrictionChange;
 
 export { defaultDeploymentRegistry }
 
@@ -3345,6 +3467,18 @@ export type DescribableCrosschainMessage = Pick<CrosschainInnerMessage, 'message
 
 // @public
 export function describeCrosschainMessage(message: DescribableCrosschainMessage, context?: CrosschainMessageDescriptionContext): string;
+
+// @public
+export function describeHubCall(functionName: string, args: Readonly<Record<string, unknown>> | null | undefined, context?: CrosschainMessageDescriptionContext): HubCallDescription | undefined;
+
+// @public
+export function describeManagerCall(kind: ManagerCallTargetKind, payload: HexString, context?: CrosschainMessageDescriptionContext, direction?: ManagerCallDirection): string | undefined;
+
+// @public
+export function describeRestriction(change: RestrictionChange, at: number | undefined, where?: string): {
+    line: string;
+    grants: boolean | null;
+};
 
 // @public
 export interface DirectIssuanceInFlight {
@@ -3496,6 +3630,18 @@ export type GuardRow = {
 
 // @public (undocumented)
 export type HexString = `0x${string}`;
+
+// @public
+export interface HoldingSnapshot {
+    amount: Balance;
+    timestamp: Date;
+}
+
+// @public
+export type HubCallDescription = {
+    line: string;
+    grants: boolean | null;
+};
 
 // @public
 export interface HubExecutionPolicy {
@@ -3932,6 +4078,18 @@ export interface MagicVariableContext {
 export type MagicVariableKey = (typeof MAGIC_VARIABLE_KEYS)[number];
 
 // @public
+export type ManagerCallDirection = 'fromHub' | 'fromSpoke';
+
+// @public
+export function managerCallFields(kind: ManagerCallTargetKind, payload: HexString, context?: CrosschainMessageDescriptionContext, direction?: ManagerCallDirection): CrosschainMessageField[];
+
+// @public
+export type ManagerCallTargetKind = 'navManager' | 'bridgeCircuitBreaker' | 'tokenBridge' | 'adapterFailover' | 'supervisor' | 'accountingToken' | 'onOffRamp' | 'queueManager' | 'shareManager' | 'slippageGuard' | 'shareTokenRegistrar' | 'transferHook' | 'subsidyManager' | 'oracleValuation' | 'batchRequestManager' | 'syncManager' | 'onchainPM';
+
+// @public
+export function managerCallTargetKindOf(registryKey: string): ManagerCallTargetKind | null;
+
+// @public
 export type ManagerProgress = 'CanManage' | 'CanNotManage' | null;
 
 // @public
@@ -3959,6 +4117,9 @@ export const MAX_STATE_SLOTS = 128;
 
 // @public
 export const MAX_TRANSACTION_GAS = 16777216n;
+
+// @public
+export const MEMBERSHIP_NEVER_EXPIRES = 4294967295n;
 
 // @public
 export class MerkleProofManager extends Entity {
@@ -4160,6 +4321,15 @@ export type MigrationGateTarget = {
     centrifugeId?: CentrifugeId;
     assetId?: string;
     destinationCentrifugeId?: CentrifugeId;
+};
+
+// @public
+export type MigrationGatewaySweepProgress = {
+    centrifugeId: CentrifugeId;
+    fromBlock: bigint;
+    readTo: bigint;
+    head: bigint;
+    status: 'reading' | 'done' | 'failed';
 };
 
 // @public (undocumented)
@@ -4643,6 +4813,16 @@ export class OnchainPM extends Entity {
     }): Transaction;
 }
 
+// @public
+export interface OnchainPMExecution {
+    centrifugeId: CentrifugeId;
+    createdAt: Date;
+    logIndex: number;
+    scriptHash: HexString;
+    strategistAddress: HexString;
+    transactionHash: HexString;
+}
+
 // @public (undocumented)
 export class OnOffRampManager extends Entity {
     constructor(_root: Centrifuge, network: PoolNetwork, shareClass: ShareClass, onrampAddress: HexString);
@@ -4665,6 +4845,7 @@ export class OnOffRampManager extends Entity {
     receivers(): Query<    {
     assetAddress: `0x${string}`;
     receiverAddress: `0x${string}`;
+    isEnabled: boolean;
     assetId: AssetId;
     }[]>;
     // (undocumented)
@@ -4984,6 +5165,18 @@ export type PlanBudgets = {
 };
 
 // @public
+export type PlannedTransaction = {
+    title: string;
+    centrifugeId: CentrifugeId;
+    chainId: number;
+};
+
+// @public
+export type PlanTransactionsOptions = {
+    fromAddress?: HexString;
+};
+
+// @public
 export class PolicyDeniedError extends CentrifugeError {
     constructor(message: string, violations?: unknown[], code?: string);
     readonly code?: string;
@@ -5075,12 +5268,14 @@ export class Pool extends Entity {
         leaves: WorkflowPolicyLeaf[];
     }>;
     authorizations(): Query<PoolAuthorizationList>;
+    // @deprecated (undocumented)
     balanceSheetManagers(): Query<{
         address: `0x${string}`;
         centrifugeId: number;
-        type: string;
+        type: SpokeManagerType;
     }[]>;
-    balanceSheetManagerStatus(): Query<BalanceSheetManagerStatus[]>;
+    // @deprecated (undocumented)
+    balanceSheetManagerStatus(): Query<SpokeManagerStatus[]>;
     basin(chainId: number, basinAddress: HexString, tokenId: string): Basin;
     cancelAuthorization(data: HexString): Transaction;
     // (undocumented)
@@ -5215,6 +5410,9 @@ export class Pool extends Entity {
     migrationStep(operation: MigrationOperation, options?: MigrationSendOptions): Transaction;
     network(centrifugeId: CentrifugeId): Query<PoolNetwork>;
     networks(): Query<PoolNetwork[]>;
+    onchainPMExecutions(options?: {
+        limit?: number;
+    }): Query<OnchainPMExecution[]>;
     pinMigrationRecord(record: MigrationRecord): Promise<string>;
     planAccountingUpdate(opts: {
         strategist: HexString;
@@ -5293,6 +5491,12 @@ export class Pool extends Entity {
             liability: number | null;
         };
     }[]>;
+    spokeManagers(): Query<{
+        address: `0x${string}`;
+        centrifugeId: number;
+        type: SpokeManagerType;
+    }[]>;
+    spokeManagerStatus(): Query<SpokeManagerStatus[]>;
     // (undocumented)
     update(metadataInput: (Partial<PoolMetadataInput> | null) | undefined, updatedShareClasses: ({
         id: ShareClassId;
@@ -5689,6 +5893,11 @@ export class PoolReports extends Entity {
     shareYields(filter?: ShareYieldsReportFilter): Query<ShareYieldsReport>;
 }
 
+// @public
+export type PoolsFilter = {
+    hubManager?: HexString;
+};
+
 // @public (undocumented)
 export class PoolSharePricesReport extends Entity {
     constructor(centrifuge: Centrifuge, poolReports: PoolReports);
@@ -5709,8 +5918,47 @@ export class PoolShareYieldsReport extends Entity {
     report(filter?: ShareYieldsReportFilter): Query<ShareYieldsReport>;
 }
 
+// @public
+export type PoolsInclude = {
+    details?: boolean;
+    orderTotals?: false;
+} | {
+    details: true;
+    orderTotals?: boolean;
+};
+
+// @public
+export type PoolsIncludedField<V, K extends string, T> = [V] extends [true] ? {
+    [P in K]: T;
+} : [V] extends [false | undefined] ? Record<never, never> : {
+    [P in K]?: T;
+};
+
+// @public
+export type PoolsIncludeFlag<I, K extends string> = [I] extends [{
+    [P in K]?: infer V;
+}] ? unknown extends V ? undefined : V : undefined;
+
+// @public
+export type PoolSummaryCurrency = {
+    name: string;
+    symbol: string;
+    decimals: number;
+};
+
+// @public
+export type PoolSummaryDetails = {
+    currency: PoolSummaryCurrency | null;
+    shareClasses: ShareClassSummary[];
+};
+
+// @public
+export type PoolWithInclude<I extends PoolsInclude> = {
+    pool: Pool;
+} & PoolsIncludedField<PoolsIncludeFlag<I, 'details'>, 'details', PoolSummaryDetails> & PoolsIncludedField<PoolsIncludeFlag<I, 'orderTotals'>, 'orderTotals', ShareClassOrderTotalsEntry[]>;
+
 // @public (undocumented)
-export const PRECHECK_CODES: readonly ["gateway.hubToSpoke.noExecutedOnLane", "gateway.hubToSpoke.notExecuted", "gateway.hubToSpoke.parkedTransferIgnored", "gateway.hubToSpoke.sameChainSpoke", "gateway.hubToSpoke.summary", "gateway.quiet.candidatesGap", "gateway.quiet.deferredToSpokes", "gateway.quiet.messageInFlight", "gateway.quiet.parkedTransferIgnored", "gateway.quiet.stuckPriceNotifies", "gateway.quiet.stuckSetPoolAdapters", "gateway.quiet.summary", "gateway.quiet.underpaidNotQueried", "hub.admins.admin", "hub.admins.candidatesGap", "hub.admins.issuerContract", "hub.admins.leftOnV32", "hub.admins.noLiveManager", "hub.admins.removedByOnboard", "hub.armingRecord.notArmed", "hub.assets.summary", "hub.breaker.circuitBreaker", "hub.identity.summary", "hub.identity.unknownToRegistry", "hub.investorOrders.candidatesGap", "hub.investorOrders.depositPending", "hub.investorOrders.investorSetGap", "hub.investorOrders.queuedDeposit", "hub.investorOrders.queuedDepositCancelling", "hub.investorOrders.queuedRedeem", "hub.investorOrders.queuedRedeemCancelling", "hub.investorOrders.redeemPending", "hub.investorOrders.summary", "hub.investorOrders.unclaimedDepositRounds", "hub.investorOrders.unclaimedRedeemRounds", "hub.liabilities.liability", "hub.liabilities.summary", "hub.operator.liveManager", "hub.operator.notInCandidates", "hub.operator.notManager", "hub.orders.depositEpochsCarried", "hub.orders.depositNotIssued", "hub.orders.pendingDeposit", "hub.orders.pendingRedeem", "hub.orders.redeemEpochsCarried", "hub.orders.redeemNotRevoked", "hub.orders.summary", "hub.reservation.notReserved", "hub.reservation.pastInitiate", "hub.reservation.reserved", "hub.reservation.unread", "hub.spokes.inactive", "hub.spokes.notRead", "hub.spokes.nothingToArm", "hub.spokes.setGap", "hub.spokes.sources", "hub.spokes.unreadable", "lanes.kindMismatch", "lanes.layerZeroOnly", "lanes.noClient", "lanes.noPoolAdapters", "lanes.noV33Stack", "lanes.peerSide", "lanes.peerUnreadable", "lanes.side", "migration.onV33", "spoke.assetIds.diverged", "spoke.assetIds.noV33Registry", "spoke.assetIds.renamedOnRotation", "spoke.assetIds.summary", "spoke.assetPrices.summary", "spoke.claimables.cancelledDeposit", "spoke.claimables.cancelledRedeem", "spoke.claimables.candidatesGap", "spoke.claimables.investorSetGap", "spoke.claimables.maxMint", "spoke.claimables.maxWithdraw", "spoke.claimables.pendingDeposit", "spoke.claimables.pendingRedeem", "spoke.claimables.summary", "spoke.classes.none", "spoke.classes.token", "spoke.escrow.alreadyRotated", "spoke.escrow.balanced", "spoke.escrow.belowTotals", "spoke.escrow.erc6909.accountingTokenDropped", "spoke.escrow.erc6909.leftBehind", "spoke.escrow.erc6909.positionsGap", "spoke.escrow.erc6909.stayed", "spoke.escrow.foreign.admitsUnknown", "spoke.escrow.foreign.noHook", "spoke.escrow.foreign.notOursRefuses", "spoke.escrow.foreign.probeFailed", "spoke.escrow.foreign.refusesUnknown", "spoke.escrow.ownShares", "spoke.escrow.reservations", "spoke.escrow.reservedReleased", "spoke.escrow.reservedWillRelease", "spoke.escrow.summary", "spoke.escrow.surplus", "spoke.foreignShareTokens.classCeiling", "spoke.foreignShareTokens.crossCheck", "spoke.foreignShareTokens.escrowAdmitted", "spoke.foreignShareTokens.escrowNotAdmitted", "spoke.foreignShareTokens.indexerDisagrees", "spoke.foreignShareTokens.membershipLapsed", "spoke.foreignShareTokens.noIndexerEntry", "spoke.foreignShareTokens.outsideProbe", "spoke.foreignShareTokens.probeEdge", "spoke.foreignShareTokens.probeSource", "spoke.foreignShareTokens.summary", "spoke.holderMemberships.holdsWithoutMembership", "spoke.holderMemberships.hookUnreadable", "spoke.holderMemberships.member", "spoke.holderMemberships.summary", "spoke.hookManagers.grant", "spoke.hookManagers.noHooks", "spoke.hookManagers.notEnumerated", "spoke.hookManagers.summary", "spoke.hookManagers.sweepGap", "spoke.hooks.alreadyV33", "spoke.hooks.kindChanges", "spoke.hooks.mapSource", "spoke.hooks.mapped", "spoke.hooks.mappedSameKind", "spoke.hooks.missingFromMap", "spoke.hooks.noHook", "spoke.hooks.notOurs", "spoke.hooks.targetsUnread", "spoke.managers.balanceSheet", "spoke.managers.balanceSheetGap", "spoke.managers.gatewaySweep", "spoke.managers.gatewaySweepFailed", "spoke.managers.liveGatewayManager", "spoke.managers.summary", "spoke.pointer.arm", "spoke.pointer.frozen", "spoke.pointer.notArm", "spoke.pointer.vaultless", "spoke.ramps.assetNotRegistered", "spoke.ramps.assetOnSpoke", "spoke.ramps.assetOnSpokeAndHub", "spoke.ramps.assetRegisteredLater", "spoke.ramps.assetUnknownToHub", "spoke.ramps.classMissing", "spoke.ramps.config", "spoke.ramps.configGap", "spoke.ramps.instanceMismatch", "spoke.ramps.noConfig", "spoke.ramps.noV33Stack", "spoke.ramps.notBound", "spoke.ramps.notGranted", "spoke.ramps.notRelayer", "spoke.ramps.preview", "spoke.ramps.replayed", "spoke.ramps.summary", "spoke.ramps.twoForOneClass", "spoke.report.stopped", "spoke.syncReserves.maxReserve", "spoke.syncReserves.summary", "spoke.valuations.answers", "spoke.valuations.noCode", "spoke.valuations.notCarried", "spoke.valuations.stackValuation", "spoke.valuations.wrongShape", "spoke.vaults.alreadyConfigured", "spoke.vaults.notWarded", "spoke.vaults.setGap", "spoke.vaults.summary", "spoke.vaults.unknownToRegistry", "spoke.vaults.vault", "spoke.vaults.wardSummary"];
+export const PRECHECK_CODES: readonly ["gateway.hubToSpoke.noExecutedOnLane", "gateway.hubToSpoke.notExecuted", "gateway.hubToSpoke.parkedTransferIgnored", "gateway.hubToSpoke.sameChainSpoke", "gateway.hubToSpoke.summary", "gateway.quiet.candidatesGap", "gateway.quiet.deferredToSpokes", "gateway.quiet.messageInFlight", "gateway.quiet.parkedTransferIgnored", "gateway.quiet.stuckPriceNotifies", "gateway.quiet.stuckSetPoolAdapters", "gateway.quiet.summary", "gateway.quiet.underpaidNotQueried", "hub.admins.admin", "hub.admins.candidatesGap", "hub.admins.issuerContract", "hub.admins.leftOnV32", "hub.admins.noLiveManager", "hub.admins.removedByOnboard", "hub.armingRecord.notArmed", "hub.assets.summary", "hub.breaker.circuitBreaker", "hub.identity.summary", "hub.identity.unknownToRegistry", "hub.investorOrders.candidatesGap", "hub.investorOrders.depositPending", "hub.investorOrders.investorSetGap", "hub.investorOrders.queuedDeposit", "hub.investorOrders.queuedDepositCancelling", "hub.investorOrders.queuedRedeem", "hub.investorOrders.queuedRedeemCancelling", "hub.investorOrders.redeemPending", "hub.investorOrders.summary", "hub.investorOrders.unclaimedDepositRounds", "hub.investorOrders.unclaimedRedeemRounds", "hub.liabilities.liability", "hub.liabilities.summary", "hub.operator.liveManager", "hub.operator.notInCandidates", "hub.operator.notManager", "hub.orders.depositEpochsCarried", "hub.orders.depositNotIssued", "hub.orders.pendingDeposit", "hub.orders.pendingRedeem", "hub.orders.redeemEpochsCarried", "hub.orders.redeemNotRevoked", "hub.orders.summary", "hub.reservation.notReserved", "hub.reservation.pastInitiate", "hub.reservation.reserved", "hub.reservation.unread", "hub.spokes.inactive", "hub.spokes.notRead", "hub.spokes.nothingToArm", "hub.spokes.setGap", "hub.spokes.sources", "hub.spokes.unreadable", "lanes.kindMismatch", "lanes.layerZeroOnly", "lanes.noClient", "lanes.noPoolAdapters", "lanes.noV33Stack", "lanes.peerSide", "lanes.peerUnreadable", "lanes.side", "migration.onV33", "spoke.assetIds.diverged", "spoke.assetIds.noV33Registry", "spoke.assetIds.renamedOnRotation", "spoke.assetIds.summary", "spoke.assetPrices.summary", "spoke.claimables.cancelledDeposit", "spoke.claimables.cancelledRedeem", "spoke.claimables.candidatesGap", "spoke.claimables.investorSetGap", "spoke.claimables.maxMint", "spoke.claimables.maxWithdraw", "spoke.claimables.pendingDeposit", "spoke.claimables.pendingRedeem", "spoke.claimables.summary", "spoke.classes.none", "spoke.classes.token", "spoke.escrow.alreadyRotated", "spoke.escrow.balanced", "spoke.escrow.belowTotals", "spoke.escrow.erc6909.accountingTokenDropped", "spoke.escrow.erc6909.leftBehind", "spoke.escrow.erc6909.positionsGap", "spoke.escrow.erc6909.stayed", "spoke.escrow.foreign.admitsUnknown", "spoke.escrow.foreign.noHook", "spoke.escrow.foreign.notOursRefuses", "spoke.escrow.foreign.probeFailed", "spoke.escrow.foreign.refusesUnknown", "spoke.escrow.ownShares", "spoke.escrow.reservations", "spoke.escrow.reservedReleased", "spoke.escrow.reservedWillRelease", "spoke.escrow.summary", "spoke.escrow.surplus", "spoke.foreignShareTokens.classCeiling", "spoke.foreignShareTokens.crossCheck", "spoke.foreignShareTokens.escrowAdmitted", "spoke.foreignShareTokens.escrowNotAdmitted", "spoke.foreignShareTokens.indexerDisagrees", "spoke.foreignShareTokens.membershipLapsed", "spoke.foreignShareTokens.noIndexerEntry", "spoke.foreignShareTokens.outsideProbe", "spoke.foreignShareTokens.probeEdge", "spoke.foreignShareTokens.probeSource", "spoke.foreignShareTokens.summary", "spoke.holderMemberships.holdsWithoutMembership", "spoke.holderMemberships.hookUnreadable", "spoke.holderMemberships.member", "spoke.holderMemberships.summary", "spoke.hookManagers.grant", "spoke.hookManagers.noHooks", "spoke.hookManagers.notEnumerated", "spoke.hookManagers.summary", "spoke.hookManagers.sweepGap", "spoke.hooks.alreadyV33", "spoke.hooks.kindChanges", "spoke.hooks.mapSource", "spoke.hooks.mapped", "spoke.hooks.mappedSameKind", "spoke.hooks.missingFromMap", "spoke.hooks.noHook", "spoke.hooks.notOurs", "spoke.hooks.targetsUnread", "spoke.managers.balanceSheet", "spoke.managers.balanceSheetGap", "spoke.managers.gatewaySweep", "spoke.managers.gatewaySweepFailed", "spoke.managers.gatewaySweepSkipped", "spoke.managers.liveGatewayManager", "spoke.managers.summary", "spoke.pointer.arm", "spoke.pointer.frozen", "spoke.pointer.notArm", "spoke.pointer.vaultless", "spoke.ramps.assetNotRegistered", "spoke.ramps.assetOnSpoke", "spoke.ramps.assetOnSpokeAndHub", "spoke.ramps.assetRegisteredLater", "spoke.ramps.assetUnknownToHub", "spoke.ramps.classMissing", "spoke.ramps.config", "spoke.ramps.configGap", "spoke.ramps.instanceMismatch", "spoke.ramps.noConfig", "spoke.ramps.noV33Stack", "spoke.ramps.notBound", "spoke.ramps.notGranted", "spoke.ramps.notRelayer", "spoke.ramps.preview", "spoke.ramps.replayed", "spoke.ramps.summary", "spoke.ramps.twoForOneClass", "spoke.report.stopped", "spoke.syncReserves.maxReserve", "spoke.syncReserves.summary", "spoke.valuations.answers", "spoke.valuations.noCode", "spoke.valuations.notCarried", "spoke.valuations.stackValuation", "spoke.valuations.wrongShape", "spoke.vaults.alreadyConfigured", "spoke.vaults.notWarded", "spoke.vaults.setGap", "spoke.vaults.summary", "spoke.vaults.unknownToRegistry", "spoke.vaults.vault", "spoke.vaults.wardSummary"];
 
 // @public (undocumented)
 export type PreCheckAmount = {
@@ -5998,6 +6246,18 @@ export interface RestDataSourceOptions {
 }
 
 // @public
+export type RestrictionChange = {
+    type: 'member';
+    user: string | undefined;
+    validUntil: bigint | undefined;
+} | {
+    type: 'freeze' | 'unfreeze';
+    user: string | undefined;
+} | {
+    type: 'unknown';
+};
+
+// @public
 export interface RestrictionWriteOptions {
     refundAddress?: HexString;
 }
@@ -6175,6 +6435,7 @@ export class ShareClass extends Entity {
     allowedCrosschainTransferDestinations(sourceCentrifugeId: CentrifugeId, receiver: HexString): Query<Map<number, boolean>>;
     approveDepositsAndIssueShares(assets: DepositOrderInstruction[], options?: OrderWriteOptions): Transaction;
     approveRedeemsAndRevokeShares(assets: RedeemOrderInstruction[], options?: OrderWriteOptions): Transaction;
+    authorizeBridgeTransfer(transfer: BridgeTransfer): Transaction;
     balances(centrifugeId?: CentrifugeId): Query<{
         assetId: AssetId;
         escrowAddress: `0x${string}`;
@@ -6207,6 +6468,8 @@ export class ShareClass extends Entity {
     // (undocumented)
     balanceSheet(centrifugeId: CentrifugeId): Query<BalanceSheet>;
     bridgeLimit(originCentrifugeId: CentrifugeId): Query<BridgeLimit>;
+    bridgeTransferAuthorizations(transfer: BridgeTransfer): Query<number>;
+    cancelBridgeTransferAuthorizations(transfer: BridgeTransfer): Transaction;
     claimDeposit(assetId: AssetId, investor: HexString): Transaction;
     claimRedeem(assetId: AssetId, investor: HexString): Transaction;
     closedInvestments(): Query<any[]>;
@@ -6280,6 +6543,7 @@ export class ShareClass extends Entity {
         };
     }[]>;
     freezeMember(address: HexString, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
+    freezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId): Transaction;
     holders(options?: {
         limit?: number;
         offset?: number;
@@ -6307,6 +6571,9 @@ export class ShareClass extends Entity {
         pageInfo: PageInfo;
         totalCount: number;
     }>;
+    holdingSnapshots(assetId: AssetId, escrowAddress: HexString, options?: {
+        limit?: number;
+    }): Query<HoldingSnapshot[]>;
     // (undocumented)
     id: ShareClassId;
     investmentsByVault(centrifugeId: CentrifugeId): Query<{
@@ -6440,6 +6707,8 @@ export class ShareClass extends Entity {
         getQueuedRedeemByAsset: (assetId: AssetId | string) => Balance | undefined;
         getAssetPrice: (assetId: AssetId | string) => Price | undefined;
     }>;
+    setBridgeLimit(originCentrifugeId: CentrifugeId, max: Balance, windowSeconds: number): Transaction;
+    setBridgePaused(paused: boolean): Transaction;
     // (undocumented)
     setMaxAssetPriceAge(assetId: AssetId, maxPriceAge: number): Transaction;
     // (undocumented)
@@ -6448,11 +6717,18 @@ export class ShareClass extends Entity {
         from?: Date;
         to?: Date;
     }): Query<SharePriceUpdate[]>;
+    transactions(options?: {
+        types?: TokenTransactionType[];
+        limit?: number;
+        offset?: number;
+    }): Query<TokenTransactions>;
     unfreezeMember(address: HexString, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
+    unfreezeMemberAsHookManager(address: HexString, centrifugeId: CentrifugeId): Transaction;
     updateHook(centrifugeId: CentrifugeId, hook: HexString): Transaction;
     updateHookAndValuation(centrifugeId: CentrifugeId, hook?: HexString, valuation?: HexString): Transaction;
     updateHookManager(centrifugeId: CentrifugeId, manager: HexString, canManage?: boolean): Transaction;
     updateMember(address: HexString, validUntil: number, centrifugeId: CentrifugeId, options?: RestrictionWriteOptions): Transaction;
+    updateMemberAsHookManager(address: HexString, validUntil: number, centrifugeId: CentrifugeId): Transaction;
     updateMembers(members: {
         address: HexString;
         validUntil: number;
@@ -6518,6 +6794,36 @@ export type ShareClassInput = {
     apy?: ApyMode | LegacyApyMode | null;
     salt?: string;
     defaultAccounts?: PoolMetadata['shareClasses'][HexString]['defaultAccounts'];
+};
+
+// @public
+export type ShareClassOrderTotals = {
+    pendingInvestments: Balance;
+    queuedInvestments: Balance;
+    approvedInvestments: Balance;
+    pendingRedemptions: Balance;
+    queuedRedemptions: Balance;
+    approvedRedemptions: Balance;
+};
+
+// @public
+export type ShareClassOrderTotalsEntry = {
+    shareClassId: ShareClassId;
+    totals: ShareClassOrderTotals | null;
+};
+
+// @public
+export type ShareClassSummary = {
+    shareClass: ShareClass;
+    id: ShareClassId;
+    name: string;
+    symbol: string;
+    pricePerShare: Price | null;
+    priceComputedAt: Date | null;
+    totalIssuance: Balance;
+    nav: Balance | null;
+    hubCentrifugeId: CentrifugeId;
+    deployedCentrifugeIds: CentrifugeId[];
 };
 
 // @public
@@ -6616,6 +6922,18 @@ export { SPOKE_GATE_STATE }
 export { SpokeGateState }
 
 // @public
+export type SpokeManagerStatus = {
+    address: HexString;
+    centrifugeId: number;
+    type: SpokeManagerType;
+    isBalancesheetManager: boolean;
+    crosschainInProgress: ManagerProgress;
+};
+
+// @public
+export type SpokeManagerType = 'AsyncRequestManager' | 'SyncManager' | 'QueueManager' | 'ShareManager' | 'Custom';
+
+// @public
 export const STATICCALL: 2;
 
 // @public
@@ -6676,6 +6994,52 @@ export type TextBlock = BlockBase & {
 
 // @public (undocumented)
 export function toHashedPolicyLeaf(policy: MerkleProofPolicy, argsEncoded: HexString): HexString;
+
+// @public
+export interface TokenTransaction {
+    account: HexString;
+    amount: Balance;
+    // (undocumented)
+    centrifugeId: CentrifugeId;
+    // (undocumented)
+    createdAt: string;
+    currency: {
+        id: AssetId;
+        address: HexString;
+        symbol: string;
+        amount: Balance;
+    } | null;
+    // (undocumented)
+    epochIndex: number | null;
+    from: HexString | null;
+    // (undocumented)
+    fromCentrifugeId: CentrifugeId | null;
+    // (undocumented)
+    holderKind: 'INVESTOR' | 'PROTOCOL';
+    // (undocumented)
+    logIndex: number;
+    price: Price | null;
+    to: HexString | null;
+    // (undocumented)
+    toCentrifugeId: CentrifugeId | null;
+    // (undocumented)
+    txHash: HexString;
+    // (undocumented)
+    type: TokenTransactionType;
+}
+
+// @public (undocumented)
+export interface TokenTransactions {
+    // (undocumented)
+    pageInfo: PageInfo;
+    // (undocumented)
+    totalCount: number;
+    // (undocumented)
+    transactions: TokenTransaction[];
+}
+
+// @public (undocumented)
+export type TokenTransactionType = InvestorTransactionType;
 
 // @public (undocumented)
 export type Transaction = Query<OperationStatus> & {
