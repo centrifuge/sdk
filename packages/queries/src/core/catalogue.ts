@@ -20,10 +20,12 @@ import type {
   HoldingEscrow,
   HoldingEscrowSnapshot,
   InvestorAmounts,
+  InvestorMembershipChanges,
   InvestorOrderHistory,
   InvestorPosition,
   InvestorToken,
   InvestorTransaction,
+  MembershipChangesSince,
   MerkleProofManager,
   OffRampAddress,
   OffRampRelayer,
@@ -40,8 +42,10 @@ import type {
   ShareYieldSnapshot,
   SnapshotWatermark,
   TokenInstance,
+  PoolToken,
   TokenMeta,
   TokenSnapshot,
+  UnclaimedDeposit,
   Vault,
   WhitelistedInvestor,
 } from "./types";
@@ -199,6 +203,13 @@ const investorAccountParam = z
 
 const investorAccountsParam = z.array(investorAccountParam).min(1).max(20);
 
+const historyCursorParam = z
+  .object({
+    at: z.string().datetime({ offset: true }),
+    id: z.string().min(1),
+  })
+  .strict();
+
 /** Page size with a defensive ceiling; adapters never return unbounded pages. */
 const limitParam = z.number().int().positive().max(1000).default(100);
 
@@ -341,6 +352,17 @@ export const catalogue = {
   ),
 
   /**
+   * The share tokens of a pool, one row per deployed network, stub share
+   * classes left out. No page bound: a pool has a handful of share classes on
+   * a handful of networks, and a caller keyed by token and network needs all
+   * of them to tell a known token from an unknown one.
+   */
+  poolTokens: defineQuery<PoolToken[]>()(
+    "poolTokens",
+    z.object({ poolId: poolIdParam }).strict(),
+  ),
+
+  /**
    * Holding escrows of one share class, with the holding and asset joined —
    * the indexer half of `shareClass.balances()`.
    *
@@ -408,10 +430,9 @@ export const catalogue = {
    * Off-ramp receivers of one share class on one network, with the hub asset
    * id joined; the entry the SDK's `offRampAddresses` is routed onto.
    *
-   * Backs `onOffRampManager.receivers()`. Disabled receivers are INCLUDED:
-   * `is_enabled` is not part of the frozen shape and the SDK does not filter
-   * on it, so filtering here would make the REST body a subset of what public
-   * mode returns for the same call.
+   * Backs `onOffRampManager.receivers()`. Disabled receivers are included,
+   * with `isEnabled: false`: the SDK hands the flag to the caller and does not
+   * filter on it, and neither does any transport.
    */
   offRampAddresses: defineQuery<OffRampAddress[]>()(
     "offRampAddresses",
@@ -440,8 +461,10 @@ export const catalogue = {
    * On-ramp assets of one share class on one network, with the hub asset id
    * joined; the entry the SDK's `onRampAssets` is routed onto.
    *
-   * Backs `onOffRampManager.assets()`. Disabled assets are INCLUDED, same
-   * reasoning as `offRampAddresses`.
+   * Backs `onOffRampManager.assets()`. Disabled assets are INCLUDED:
+   * `is_enabled` is not part of the frozen shape and the SDK does not filter
+   * on it, so filtering here would make the REST body a subset of what public
+   * mode returns for the same call.
    */
   onRampAssets: defineQuery<OnRampAsset[]>()(
     "onRampAssets",
@@ -979,7 +1002,7 @@ export const catalogue = {
    * Rows are returned unfiltered by role: `isHubManager` and
    * `isBalancesheetManager` are both served and both may be false (a manager
    * whose grants were revoked). The SDK filters entity-side —
-   * `pool.poolManagers()` on `isHubManager`, `pool.balanceSheetManagers()` on
+   * `pool.poolManagers()` on `isHubManager`, `pool.spokeManagers()` on
    * `isBalancesheetManager` — from this one read, so filtering here would break
    * three other entity methods to serve one.
    */
@@ -1272,14 +1295,34 @@ export const catalogue = {
       .object({
         poolId: poolIdParam,
         accounts: investorAccountsParam,
-        before: z
-          .object({
-            at: z.string().datetime({ offset: true }),
-            id: z.string().min(1),
-          })
-          .strict()
-          .optional(),
+        before: historyCursorParam.optional(),
         limit: z.number().int().positive().max(200),
+      })
+      .strict(),
+  ),
+
+  investorMembershipChanges: defineQuery<InvestorMembershipChanges>()(
+    "investorMembershipChanges",
+    z
+      .object({
+        poolId: poolIdParam,
+        accounts: investorAccountsParam,
+        before: historyCursorParam.optional(),
+        limit: z.number().int().positive().max(200),
+      })
+      .strict(),
+  ),
+
+  membershipChangesSince: defineQuery<MembershipChangesSince>()(
+    "membershipChangesSince",
+    z
+      .object({
+        after: z
+          .string()
+          .regex(/^\d{1,19}$/)
+          .optional(),
+        olderThan: z.string().datetime({ offset: true }),
+        limit: z.number().int().positive().max(500),
       })
       .strict(),
   ),
@@ -1364,6 +1407,43 @@ export const catalogue = {
   investorTransactions: defineQuery<InvestorTransaction[]>()(
     "investorTransactions",
     z.object({ after: blockWatermarkParam, limit: limitParam }).strict(),
+  ),
+
+  /**
+   * Investor accounts with executed deposits still unclaimed: a
+   * `DEPOSIT_CLAIMABLE` row between `since` and `olderThan`, and the shares of
+   * the `DEPOSIT_CLAIMABLE` rows up to `olderThan` above the shares of every
+   * `DEPOSIT_CLAIMED` row, per pool, token, network and account. Claims settle
+   * the oldest executions first, so a newer execution does not count against
+   * an older one already claimed. Ordered by that key; `after` is the last key
+   * of the previous page. Protocol holders and accounts that are not 20-byte
+   * hex (`0x` before enrichment) are left out. A remainder worth no more than
+   * one asset base unit per row is the dust `deposit(assets)` rounding leaves,
+   * not an unclaimed deposit.
+   *
+   * Known limitation: claimable rows carry the vault `controller` and claimed
+   * rows the `Deposit` event's `owner`, the receiver. A claim to another
+   * receiver never offsets the controller's shares, so its account stays
+   * listed until api-v4 keys `DEPOSIT_CLAIMED` on the controller.
+   */
+  unclaimedDeposits: defineQuery<UnclaimedDeposit[]>()(
+    "unclaimedDeposits",
+    z
+      .object({
+        since: z.iso.datetime(),
+        olderThan: z.iso.datetime(),
+        limit: limitParam,
+        after: z
+          .object({
+            poolId: poolIdParam,
+            tokenId: tokenIdParam,
+            centrifugeId: centrifugeIdParam,
+            account: addressParam,
+          })
+          .strict()
+          .optional(),
+      })
+      .strict(),
   ),
 
   /**

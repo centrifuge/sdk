@@ -552,6 +552,7 @@ export const API_V3_DOCUMENTS: Record<SdkQueryName, ApiV3Document> = {
                 items {
                   assetAddress
                   receiverAddress
+                  isEnabled
                   asset {
                     id
                   }
@@ -660,6 +661,19 @@ export const API_V3_DOCUMENTS: Record<SdkQueryName, ApiV3Document> = {
             }
           }`),
 
+  poolManagersByAddress: doc(`query ($address: String!) {
+            poolManagers(where: { address: $address }, limit: 1000) {
+              items {
+                isHubManager
+                isBalancesheetManager
+                crosschainInProgress
+                address
+                centrifugeId
+                poolId
+              }
+            }
+          }`),
+
   merkleProofManagers: doc(`query ($poolId: BigInt!, $centrifugeId: String!) {
         merkleProofManagers(where: {poolId: $poolId, centrifugeId: $centrifugeId}, limit: 1000) {
           items {
@@ -687,12 +701,19 @@ export const API_V3_DOCUMENTS: Record<SdkQueryName, ApiV3Document> = {
     build: (params) => buildCrosschainPayloadDocument(params.include ?? {}),
   },
 
-  sharePricesReport: doc(`query ($filter: TokenInstanceSnapshotFilter) {
+  // Every network of a day shares one `timestamp`. Ponder appends the table's
+  // primary key (`tokenId`, `blockNumber`, `trigger`) to any `orderBy`, so the
+  // order is total and the tied rows of a day keep their place between two
+  // `offset` reads. Its `timestamp` filter has no `_lte`, so a timestamp
+  // cursor is not available here.
+  sharePricesReport:
+    doc(`query ($filter: TokenInstanceSnapshotFilter, $limit: Int!, $offset: Int!) {
 									tokenInstanceSnapshots(
 										where: $filter
 										orderBy: "timestamp"
 										orderDirection: "desc"
-										limit: 1000
+										limit: $limit
+										offset: $offset
 									) {
 										items {
 											tokenId
@@ -743,9 +764,13 @@ export const API_V3_DOCUMENTS: Record<SdkQueryName, ApiV3Document> = {
   poolMigrationSteps: UNSUPPORTED_ON_API_V3,
   shareManagerCalls: UNSUPPORTED_ON_API_V3,
   sharePriceUpdates: UNSUPPORTED_ON_API_V3,
+  holdingEscrowDailySnapshots: UNSUPPORTED_ON_API_V3,
   crosschainMessageRows: UNSUPPORTED_ON_API_V3,
   poolAuthorizationEvents: UNSUPPORTED_ON_API_V3,
   hubPolicies: UNSUPPORTED_ON_API_V3,
+  tokenTransactions: UNSUPPORTED_ON_API_V3,
+  onchainPmExecutions: UNSUPPORTED_ON_API_V3,
+  poolSummaries: UNSUPPORTED_ON_API_V3,
 };
 
 /**
@@ -851,6 +876,7 @@ export const API_V3_VARIABLES: Record<
     remote: p.remoteCentrifugeId,
   }),
   poolManagers: (p) => ({ poolId: p.poolId }),
+  poolManagersByAddress: (p) => ({ address: p.address.toLowerCase() }),
   merkleProofManagers: (p) => ({
     poolId: p.poolId,
     centrifugeId: p.centrifugeId,
@@ -863,9 +889,20 @@ export const API_V3_VARIABLES: Record<
     after: p.after,
   }),
   crosschainMessage: (p) => ({ id: p.id, index: p.index }),
-  sharePricesReport: (p) => ({
-    filter: { tokenId_in: p.tokenIds, trigger_ends_with: "NewPeriod" },
-  }),
+  sharePricesReport: (p) => {
+    if (p.from !== undefined || p.to !== undefined) {
+      throw new Error(
+        "sharePricesReport's from/to filter is only implemented for " +
+          "graphqlTarget: 'public-api'; api-v3's inclusive-bound spelling on " +
+          "token_instance_snapshot.timestamp is not verified against the live deployment.",
+      );
+    }
+    return {
+      filter: { tokenId_in: p.tokenIds, trigger_ends_with: "NewPeriod" },
+      limit: p.limit,
+      offset: p.offset,
+    };
+  },
   hubSharePricesReport: (p) => {
     if (p.from !== undefined || p.to !== undefined) {
       throw new Error(
@@ -916,9 +953,30 @@ export const API_V3_VARIABLES: Record<
         "api-v3 shape to fall back to, so it is refused rather than guessed.",
     );
   },
+  poolSummaries: () => {
+    throw new Error(
+      "poolSummaries reads every pool's share classes and orders through chain_v1 relations that api-v3 never had. " +
+        "It is only implemented for graphqlTarget: 'public-api'; there is no " +
+        "api-v3 shape to fall back to, so it is refused rather than guessed.",
+    );
+  },
+  tokenTransactions: () => {
+    throw new Error(
+      "tokenTransactions reads the sender, receiver and holder kind of chain_v1's investor transactions, which api-v3 never had. " +
+        "It is only implemented for graphqlTarget: 'public-api'; there is no " +
+        "api-v3 shape to fall back to, so it is refused rather than guessed.",
+    );
+  },
   hubPolicies: () => {
     throw new Error(
       "hubPolicies reads the chain_v1 v3.3 hub policy projection that api-v3 never had. " +
+        "It is only implemented for graphqlTarget: 'public-api'; there is no " +
+        "api-v3 shape to fall back to, so it is refused rather than guessed.",
+    );
+  },
+  onchainPmExecutions: () => {
+    throw new Error(
+      "onchainPmExecutions reads the chain_v1 v3.3 OnchainPM execution projection that api-v3 never had. " +
         "It is only implemented for graphqlTarget: 'public-api'; there is no " +
         "api-v3 shape to fall back to, so it is refused rather than guessed.",
     );
@@ -936,6 +994,14 @@ export const API_V3_VARIABLES: Record<
         "which api-v3's hubSharePricesReport document does not do and whose range operators are " +
         "unverified on api-v3. It is only implemented for graphqlTarget: 'public-api'; there is " +
         "no api-v3 shape to fall back to, so it is refused rather than guessed.",
+    );
+  },
+  holdingEscrowDailySnapshots: () => {
+    throw new Error(
+      "holdingEscrowDailySnapshots reads one holding escrow's chain_v1 snapshots through " +
+        "public-api's primary-key accessor, whose api-v3 counterpart is unverified from this " +
+        "repo. It is only implemented for graphqlTarget: 'public-api'; there is no api-v3 " +
+        "shape to fall back to, so it is refused rather than guessed.",
     );
   },
   crosschainMessageRows: () => {
@@ -1072,7 +1138,11 @@ export const API_V3_UNWRAP: Record<SdkQueryName, (data: any) => unknown> = {
         }
       : d.whitelistedInvestor,
   tokenInstancePosition: (d) => d.tokenInstancePosition,
-  offRampAddresses: (d) => d.offRampAddresss.items,
+  offRampAddresses: (d) =>
+    d.offRampAddresss.items.map((item: any) => ({
+      ...item,
+      isEnabled: item.isEnabled === true,
+    })),
   onOffRampRelayers: (d) => d.offrampRelayers.items,
   onRampAssets: (d) => d.onRampAssets.items,
   investorPortfolioSources: (d) => ({
@@ -1085,6 +1155,7 @@ export const API_V3_UNWRAP: Record<SdkQueryName, (data: any) => unknown> = {
   }),
   poolAdapters: (d) => d.poolAdapters.items,
   poolManagers: (d) => d.poolManagers.items,
+  poolManagersByAddress: (d) => d.poolManagers.items,
   merkleProofManagers: (d) => d.merkleProofManagers.items,
   onOffRampManagers: (d) => d.onOffRampManagers.items,
   // Payload reads keep their envelope: the SDK's mapper consumes the page
@@ -1103,9 +1174,13 @@ export const API_V3_UNWRAP: Record<SdkQueryName, (data: any) => unknown> = {
   poolMigrationSteps: (d) => d,
   shareManagerCalls: (d) => d,
   sharePriceUpdates: (d) => d,
+  holdingEscrowDailySnapshots: (d) => d,
   crosschainMessageRows: (d) => d,
   poolAuthorizationEvents: (d) => d,
   hubPolicies: (d) => d,
+  tokenTransactions: (d) => d,
+  onchainPmExecutions: (d) => d,
+  poolSummaries: (d) => d,
 };
 
 /** Resolve an entry's document for a call's params. */

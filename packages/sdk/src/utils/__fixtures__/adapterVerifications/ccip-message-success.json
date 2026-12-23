@@ -1,0 +1,65 @@
+{
+  "messageId": "0x840b04d314c542ed1da2530f9ed7f6bd501c6cbc4bf92669f16715c250e5db0d",
+  "sequenceNumber": "466",
+  "onramp": "0xc3423F3FB30857D9C14717b119884b1B63d250b7",
+  "offramp": "0x02c31871Caee4676C43ca73fFB6787eaD616f1Ea",
+  "origin": "0x7Bf090B97f896fB77e852CC98aa52A8Cb7DC02eC",
+  "sourceNetworkInfo": {
+    "name": "ethereum-mainnet",
+    "displayName": "Ethereum Mainnet",
+    "chainSelector": "5009297550715157269",
+    "chainId": "1",
+    "chainFamily": "EVM",
+    "environment": "mainnet",
+    "isPrivate": false,
+    "deprecated": false
+  },
+  "destNetworkInfo": {
+    "name": "pharos-mainnet",
+    "displayName": "Pharos Mainnet",
+    "chainSelector": "7801139999541420232",
+    "chainId": "1672",
+    "chainFamily": "EVM",
+    "environment": "mainnet",
+    "isPrivate": false,
+    "deprecated": false
+  },
+  "sender": "0x39CF679Eb0Ac9075CFb5f94930A367Ba1557D955",
+  "receiver": "0x39CF679Eb0Ac9075CFb5f94930A367Ba1557D955",
+  "status": "SUCCESS",
+  "sendTransactionHash": "0x1952716dbcb329c9339b52a5e0462e71c4d6bc759e3f7dc9d62f2e73ea74e709",
+  "sendTimestamp": "2026-12-14T16:22:11.000Z",
+  "sendBlockNumber": 26629682,
+  "sendLogIndex": 618,
+  "readyForManualExecution": false,
+  "finality": 0,
+  "finalityType": "FINALIZED",
+  "routerAddress": "0x80226fc0Ee2b096224EeAc085Bb9a8cba1146f7D",
+  "receiptTransactionHash": "0x1a77a18b5a7148701f728c592be479bad0ed9fff6efeefc33a3152d7736f4105",
+  "receiptTimestamp": "2026-12-14T16:35:42.000Z",
+  "receiptBlockNumber": 25626829,
+  "deliveryTime": 811000,
+  "version": "2.0.0",
+  "executor": {
+    "address": "0x6608d995bBDE874De5292bFD289643c88D176ED3",
+    "status": "EXECUTED"
+  },
+  "verifiers": {
+    "items": [
+      {
+        "sourceAddress": "0x2CaAfd3B4Cf606220580c885Bd2B448FB93dC03b",
+        "destAddress": "0x2CaAfd3B4Cf606220580c885Bd2B448FB93dC03b",
+        "metadata": {
+          "name": "Committee Verifier (Default)",
+          "logoUrl": "https://d2f70xi62kby8n.cloudfront.net/verifiers/chainlink.svg"
+        },
+        "isRequired": true,
+        "verification": {
+          "timestamp": "2026-12-14T16:35:38.757Z"
+        },
+        "status": "COMPLETED"
+      }
+    ],
+    "optionalThreshold": 0
+  }
+}

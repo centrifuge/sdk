@@ -175,6 +175,7 @@ export const PRECHECK_CODES = [
   'spoke.managers.balanceSheetGap',
   'spoke.managers.gatewaySweep',
   'spoke.managers.gatewaySweepFailed',
+  'spoke.managers.gatewaySweepSkipped',
   'spoke.managers.liveGatewayManager',
   'spoke.managers.summary',
   'spoke.pointer.arm',
@@ -3034,7 +3035,7 @@ export class MigrationPreCheck {
         cid,
         'chain',
         `${label}, hook ${hook}`,
-        "its checkERC20Transfer did not answer (it reverted or could not be read), so the probe says nothing about whether the hook admits the move: whether RotateAssets moves it is measured by walking the rotation on a fork"
+        'its checkERC20Transfer did not answer (it reverted or could not be read), so the probe says nothing about whether the hook admits the move: whether RotateAssets moves it is measured by walking the rotation on a fork'
       )
       return
     }
@@ -3578,17 +3579,21 @@ export class MigrationPreCheck {
   private async spokeManagers(site: PreCheckSite, candidates: MigrationSpokeCandidates): Promise<HexString[]> {
     const section = 'spoke.managers'
     const cid = site.centrifugeId
+    const pastOffboard = await this.localPastOffboard(site)
     const [bs, indexed, sweep] = await Promise.all([
       site.inputs.liveManagers(this.poolId, site.v32.balanceSheet, [
         ...candidates.managers,
         ...candidates.rampInstances,
       ]),
       site.inputs.liveManagers(this.poolId, site.v32.gateway, candidates.managers),
-      site.inputs
-        .gatewayManagerSweep(this.poolId)
-        .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error)))),
+      pastOffboard
+        ? null
+        : site.inputs
+            .gatewayManagerSweep(this.poolId)
+            .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error)))),
     ])
-    const swept = sweep instanceof Error ? [] : sweep.managers.filter((who) => !includes(indexed, who))
+    const swept =
+      sweep === null || sweep instanceof Error ? [] : sweep.managers.filter((who) => !includes(indexed, who))
     for (const who of bs) this.note('spoke.managers.balanceSheet', section, cid, `balance-sheet manager ${who}`)
     for (const [who, source] of [
       ...indexed.map((who) => [who, 'idxchain'] as const),
@@ -3620,7 +3625,14 @@ export class MigrationPreCheck {
       'balance-sheet managers',
       'indexer poolManagers candidates re-read on-chain; completeness not provable on-chain'
     )
-    if (sweep instanceof Error) {
+    if (sweep === null) {
+      this.note(
+        'spoke.managers.gatewaySweepSkipped',
+        section,
+        cid,
+        'the offboard landed, so the Gateway managers it removed are the migration record and the v3.2 Gateway UpdateManager sweep is not read'
+      )
+    } else if (sweep instanceof Error) {
       this.row(
         'spoke.managers.gatewaySweepFailed',
         'stop',

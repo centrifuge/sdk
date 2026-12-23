@@ -10,7 +10,7 @@ import {
   requireBytes16,
   requireBytes32,
 } from "./create-holding";
-import { parseUint64, parseUint128 } from "./money";
+import { parseUint32, parseUint64, parseUint128 } from "./money";
 import {
   addressToBytes32,
   requireCentrifugeId,
@@ -637,6 +637,145 @@ export function encodeTokenBridgeGasLimitsPayload(
       parseUint128(payload.remoteExtraGasLimit, `${field}.remoteExtraGasLimit`),
     ],
   );
+}
+
+/** `BridgeCircuitBreaker.fromHub` discriminants (`IBridgeCircuitBreaker.ConfigKind` at v3.3.0). */
+export const BRIDGE_CIRCUIT_BREAKER_CONFIG_KIND = {
+  setPaused: 0,
+  setRateLimit: 1,
+  authorizeTransfer: 2,
+  cancelTransferAuthorizations: 3,
+} as const;
+
+export type BridgeCircuitBreakerPayload =
+  | {
+      readonly kind: "setPaused";
+      readonly scId: string;
+      /** Pauses bridging of the share class from every origin; `false` lifts it. */
+      readonly isPaused: boolean;
+    }
+  | {
+      readonly kind: "setRateLimit";
+      readonly scId: string;
+      /** The origin chain the limit applies to, as a decimal string. */
+      readonly centrifugeId: string;
+      /**
+       * Shares per window from the origin, in the share token's smallest unit
+       * (uint128 decimal string). It also caps a single transfer; 0 lets only
+       * authorized transfers through.
+       */
+      readonly max: string;
+      /**
+       * The window's length in seconds (uint32 decimal string). 0 opens a new
+       * window every second, so `max` caps one block's transfers together.
+       */
+      readonly windowSeconds: string;
+    }
+  | {
+      readonly kind: "authorizeTransfer" | "cancelTransferAuthorizations";
+      readonly scId: string;
+      readonly originCentrifugeId: string;
+      readonly targetCentrifugeId: string;
+      /** The transfer's owner as the Spoke forwards it; encoded left-aligned in `bytes32`. */
+      readonly sender: string;
+      /** Encoded left-aligned in `bytes32`, as the Spoke sends it. */
+      readonly receiver: string;
+      /** Shares, in the share token's smallest unit (uint128 decimal string); never zero. */
+      readonly amount: string;
+    };
+
+/**
+ * `abi.encode(uint8 kind, bytes16 scId, ...)` as `BridgeCircuitBreaker.fromHub`
+ * decodes it. An authorization is keyed on the exact transfer
+ * (`keccak256(abi.encode(poolId, scId, origin, target, sender, receiver, amount))`),
+ * so an argument no transfer can carry (a zero amount, origin equal to target)
+ * is refused here: the contract accepts it and the authorization is never
+ * used.
+ */
+export function encodeBridgeCircuitBreakerPayload(
+  payload: BridgeCircuitBreakerPayload,
+  field = "encodeBridgeCircuitBreakerPayload",
+): Hex {
+  const kind = BRIDGE_CIRCUIT_BREAKER_CONFIG_KIND[payload.kind];
+  const scId = requireBytes16(payload.scId, `${field}.scId`);
+  switch (payload.kind) {
+    case "setPaused":
+      return encodeAbiParameters(
+        [{ type: "uint8" }, { type: "bytes16" }, { type: "bool" }],
+        [kind, scId, payload.isPaused],
+      );
+    case "setRateLimit": {
+      const centrifugeId = requireCentrifugeId(
+        parseCentrifugeId(payload.centrifugeId, `${field}.centrifugeId`),
+        `${field}.centrifugeId`,
+      );
+      const max = parseUint128(payload.max, `${field}.max`);
+      const windowSeconds = parseUint32(
+        payload.windowSeconds,
+        `${field}.windowSeconds`,
+      );
+      return encodeAbiParameters(
+        [
+          { type: "uint8" },
+          { type: "bytes16" },
+          { type: "uint16" },
+          { type: "uint128" },
+          { type: "uint32" },
+        ],
+        [kind, scId, centrifugeId, max, windowSeconds],
+      );
+    }
+    case "authorizeTransfer":
+    case "cancelTransferAuthorizations": {
+      const origin = requireCentrifugeId(
+        parseCentrifugeId(
+          payload.originCentrifugeId,
+          `${field}.originCentrifugeId`,
+        ),
+        `${field}.originCentrifugeId`,
+      );
+      const target = requireCentrifugeId(
+        parseCentrifugeId(
+          payload.targetCentrifugeId,
+          `${field}.targetCentrifugeId`,
+        ),
+        `${field}.targetCentrifugeId`,
+      );
+      if (origin === target) {
+        throw new BuilderArgumentMismatchError(
+          `${field}.targetCentrifugeId must differ from originCentrifugeId`,
+        );
+      }
+      const amount = parseUint128(payload.amount, `${field}.amount`);
+      if (amount === 0n) {
+        throw new BuilderArgumentMismatchError(
+          `${field}.amount must be non-zero`,
+        );
+      }
+      return encodeAbiParameters(
+        [
+          { type: "uint8" },
+          { type: "bytes16" },
+          { type: "uint16" },
+          { type: "uint16" },
+          { type: "bytes32" },
+          { type: "bytes32" },
+          { type: "uint128" },
+        ],
+        [
+          kind,
+          scId,
+          origin,
+          target,
+          addressToBytes32(requireAddress(payload.sender, `${field}.sender`)),
+          addressToBytes32(
+            requireAddress(payload.receiver, `${field}.receiver`),
+          ),
+          amount,
+        ],
+      );
+    }
+  }
 }
 
 export function requireVersion(

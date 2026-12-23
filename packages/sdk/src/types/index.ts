@@ -126,7 +126,7 @@ export type CurrencyDetails = {
  */
 export type ProtocolContracts = {
   root: HexString
-  gasService: HexString
+  gasService?: HexString
   gateway: HexString
   multiAdapter: HexString
   messageProcessor: HexString

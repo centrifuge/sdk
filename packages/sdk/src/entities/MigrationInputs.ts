@@ -29,6 +29,7 @@ import {
   type Abi,
   type PublicClient,
 } from 'viem'
+import { BehaviorSubject } from 'rxjs'
 import type { SdkProtocolContext } from '../Centrifuge.js'
 import { CentrifugeError } from '../errors.js'
 import type { HexString } from '../types/index.js'
@@ -141,6 +142,19 @@ export type MigrationInputsOptions = {
    * `MigrationRecords.restoreOffboarded` does before the reference derives the onboard.
    */
   migration?: HexString
+}
+
+/**
+ * How far one chain's v3.2 Gateway `UpdateManager` sweep has read: the blocks read without a gap from `fromBlock`
+ * through `readTo`, out of the range up to `head`. `failed` keeps the last block read; the reason is in the
+ * pre-check's or inventory's refusal.
+ */
+export type MigrationGatewaySweepProgress = {
+  centrifugeId: CentrifugeId
+  fromBlock: bigint
+  readTo: bigint
+  head: bigint
+  status: 'reading' | 'done' | 'failed'
 }
 
 /** @internal */
@@ -382,7 +396,8 @@ export class MigrationInputsDerivation {
     /** The chain this instance reads, never the hub's: a spoke's asset ids are keyed by its own chain. */
     readonly localCentrifugeId: CentrifugeId,
     readonly options: MigrationInputsOptions = {},
-    readonly gatewayDeployedAt: bigint | null = null
+    readonly gatewayDeployedAt: bigint | null = null,
+    readonly gatewaySweeps: GatewaySweeps = new GatewaySweeps()
   ) {}
 
   // Hub side
@@ -535,10 +550,10 @@ export class MigrationInputsDerivation {
     return sweep
   }
 
-  async liveGatewayManagers(poolId: PoolId, candidates: readonly HexString[]): Promise<HexString[]> {
+  async liveGatewayManagers(poolId: PoolId, candidates: readonly HexString[], sweepLogs = true): Promise<HexString[]> {
     const [indexed, sweep] = await Promise.all([
       this.liveManagers(poolId, this.v32.gateway, candidates),
-      this.gatewayManagerSweep(poolId),
+      sweepLogs ? this.gatewayManagerSweep(poolId) : { managers: [] },
     ])
     return unique([...indexed, ...sweep.managers])
   }
@@ -559,13 +574,21 @@ export class MigrationInputsDerivation {
       } catch (error) {
         throw new MigrationInputsReadError(
           'gatewayManagerSweep',
-          `an UpdateManager log of the v3.2 Gateway ${this.v32.gateway} did not decode (${error instanceof Error ? error.message : String(error)})`
+          `an UpdateManager log of the v3.2 Gateway ${this.v32.gateway} did not decode (${errorText(error)})`
         )
       }
       return BigInt(args.poolId) === poolId.raw ? [args.who.toLowerCase() as HexString] : []
     })
     const seen = unique(named)
-    const managers = seen.length === 0 ? [] : await this.liveManagers(poolId, this.v32.gateway, seen)
+    const managers =
+      seen.length === 0
+        ? []
+        : await this.liveManagers(poolId, this.v32.gateway, seen).catch((error: unknown) => {
+            throw new MigrationInputsReadError(
+              'gatewayManagerSweep',
+              `re-reading the v3.2 Gateway manager(pool, who) of the swept names failed (${errorText(error)})`
+            )
+          })
     return { fromBlock, logs: named.length, managers }
   }
 
@@ -581,7 +604,7 @@ export class MigrationInputsDerivation {
     const hasCode = await this.reader.hasCode(gateway, this.reader.block).catch((error: unknown) => {
       throw new MigrationInputsReadError(
         'gatewayManagerSweep',
-        `reading the v3.2 Gateway ${gateway} code at block ${this.reader.block} failed (${error instanceof Error ? error.message : String(error)})`
+        `reading the v3.2 Gateway ${gateway} code at block ${this.reader.block} failed (${errorText(error)})`
       )
     })
     if (!hasCode || deployedAt > this.reader.block) {
@@ -596,7 +619,7 @@ export class MigrationInputsDerivation {
     ]).catch((error: unknown) => {
       throw new MigrationInputsReadError(
         'gatewayManagerSweep',
-        `reading the v3.2 Gateway ${gateway} code around its recorded deployment block ${deployedAt} failed (${error instanceof Error ? error.message : String(error)}); the sweep's start is verified on chain and needs an archive RPC`
+        `reading the v3.2 Gateway ${gateway} code around its recorded deployment block ${deployedAt} failed (${errorText(error)}); the sweep's start is verified on chain and needs an archive RPC`
       )
     })
     if (codeBefore || !codeAt) {
@@ -616,55 +639,238 @@ export class MigrationInputsDerivation {
     return given
   }
 
-  private async gatewayUpdateManagerLogs(fromBlock: bigint): Promise<{ topics: HexString[]; data: HexString }[]> {
+  private async gatewayUpdateManagerLogs(fromBlock: bigint): Promise<GatewayLog[]> {
+    // Keyed by the start too, so readers that start the sweep at different blocks keep each their own.
+    const key = `${this.localCentrifugeId}:${this.v32.gateway.toLowerCase()}:${fromBlock}`
+    const { running } = this.gatewaySweeps
+    for (let other = running.get(key); other !== undefined; other = running.get(key)) {
+      await other.catch(() => undefined)
+    }
+    const sweep: Promise<GatewayLog[]> = this.sweepGatewayUpdateManagerLogs(key, fromBlock).finally(() => {
+      if (running.get(key) === sweep) running.delete(key)
+    })
+    running.set(key, sweep)
+    return sweep
+  }
+
+  private async sweepGatewayUpdateManagerLogs(key: string, fromBlock: bigint): Promise<GatewayLog[]> {
     const head = this.reader.block
-    const topics = [topicOf('UpdateManager(uint64,address,bool)')]
-    const logs: { topics: HexString[]; data: HexString }[] = []
-    let start = fromBlock
-    let span = head - fromBlock + 1n
+    const saved = this.gatewaySweeps.progress.get(key)
+    const resumable = saved !== undefined && saved.fromBlock === fromBlock && saved.readTo <= head
+    const progress: GatewaySweepProgress = resumable
+      ? { fromBlock, readTo: saved.readTo, logs: [...saved.logs] }
+      : { fromBlock, readTo: fromBlock - 1n, logs: [] }
+    const settled = head - GATEWAY_SWEEP_REORG_MARGIN
+    let readTo = progress.readTo
+    const report = (status: MigrationGatewaySweepProgress['status']) =>
+      this.gatewaySweeps.report(key, { centrifugeId: this.localCentrifugeId, fromBlock, readTo, head, status })
+    report('reading')
+    try {
+      const logs = await this.readGatewayUpdateManagerLogs(key, progress, head, settled, (to) => {
+        readTo = to
+        report('reading')
+      })
+      report('done')
+      return logs
+    } catch (error) {
+      report('failed')
+      throw error
+    }
+  }
+
+  private async readGatewayUpdateManagerLogs(
+    key: string,
+    progress: GatewaySweepProgress,
+    head: bigint,
+    settled: bigint,
+    report: (readTo: bigint) => void
+  ): Promise<GatewayLog[]> {
+    const { fromBlock } = progress
+    let span: bigint | undefined
+    if (progress.readTo < settled) {
+      span = await this.scanGatewayLogs(progress.readTo + 1n, settled, undefined, (to, logs) => {
+        progress.readTo = to
+        progress.logs.push(...logs)
+        report(to)
+        const current = this.gatewaySweeps.progress.get(key)
+        if (current === undefined || current.fromBlock !== fromBlock || current.readTo < to) {
+          this.gatewaySweeps.progress.set(key, { fromBlock, readTo: to, logs: [...progress.logs] })
+        }
+      })
+    }
+    const recent: GatewayLog[] = []
+    let reached = progress.readTo
+    if (reached < head) {
+      await this.scanGatewayLogs(progress.readTo + 1n, head, span, (to, logs) => {
+        recent.push(...logs)
+        reached = to
+        report(to)
+      })
+    }
+    if (reached < head) {
+      throw new MigrationInputsReadError(
+        'gatewayManagerSweep',
+        `the v3.2 Gateway UpdateManager logs were read without a gap from block ${fromBlock} to ${reached} only, not to the read block ${head}, so the sweep is not complete`
+      )
+    }
+    return [...progress.logs, ...recent]
+  }
+
+  private async scanGatewayLogs(
+    from: bigint,
+    to: bigint,
+    spanHint: bigint | undefined,
+    onRead: (readTo: bigint, logs: GatewayLog[]) => void
+  ): Promise<bigint> {
+    const done = new Map<bigint, { end: bigint; logs: GatewayLog[] }>()
+    let next = from
+    const finish = (start: bigint, end: bigint, logs: GatewayLog[]) => {
+      done.set(start, { end, logs })
+      const stretch: GatewayLog[] = []
+      let reached: bigint | null = null
+      for (let range = done.get(next); range !== undefined; range = done.get(next)) {
+        done.delete(next)
+        stretch.push(...range.logs)
+        reached = range.end
+        next = range.end + 1n
+      }
+      if (reached !== null) onRead(reached, stretch)
+    }
+
+    let start = from
+    let span = spanHint !== undefined && spanHint <= to - from + 1n ? spanHint : to - from + 1n
     let accepted = 0n
     let refused: bigint | null = null
-    while (start <= head) {
-      const end = start + span - 1n < head ? start + span - 1n : head
-      const size = end - start + 1n
-      let failures = 0
-      let answer: { topics: HexString[]; data: HexString }[] | undefined
-      let error: unknown
-      while (answer === undefined) {
-        try {
-          answer = await this.reader.logs({ address: this.v32.gateway, topics, fromBlock: start, toBlock: end })
-        } catch (caught) {
-          error = caught
-          if (isLogRangeRefusal(caught)) break
-          failures += 1
-          if (failures >= LOG_READ_TRIES) {
-            throw new MigrationInputsReadError(
-              'gatewayManagerSweep',
-              `the RPC failed the v3.2 Gateway UpdateManager logs of blocks ${start} to ${end} ${failures} times in a row (${errorText(caught)}), so the sweep is not complete`
-            )
-          }
-          await sleep(LOG_RETRY_DELAY_MS * failures)
-        }
+    const limiter = this.gatewaySweeps.limiter
+    const own: GatewayLogPauses = { inARow: 0, pauseMs: RATE_LIMIT_PAUSE_MS }
+    while (start <= to && !(accepted > 0n && span === accepted)) {
+      if (limiter.pause !== undefined) {
+        await limiter.pause
+        continue
       }
-      if (answer !== undefined) {
-        logs.push(...answer)
+      if (limiter.inFlight >= limiter.lanes) {
+        await limiter.wait()
+        continue
+      }
+      const end = start + span - 1n < to ? start + span - 1n : to
+      const size = end - start + 1n
+      const lanesAtStart = limiter.lanes
+      limiter.inFlight += 1
+      let answer: Awaited<ReturnType<typeof this.gatewayLogRange>>
+      try {
+        answer = await this.gatewayLogRange(start, end, () => limiter.rateLimited(own, lanesAtStart))
+      } finally {
+        limiter.inFlight -= 1
+        limiter.settle()
+      }
+      if (answer === READ_SHED) continue
+      limiter.answered(own)
+      if (Array.isArray(answer)) {
+        finish(start, end, answer)
         start = end + 1n
         if (size > accepted) accepted = size
-        if (refused !== null)
-          span = refused - accepted > accepted / 64n + 1n ? accepted + (refused - accepted) / 2n : accepted
+        span =
+          refused === null
+            ? accepted
+            : refused - accepted > accepted / 64n + 1n
+              ? accepted + (refused - accepted) / 2n
+              : accepted
       } else {
-        if (size <= 1n) {
-          throw new MigrationInputsReadError(
-            'gatewayManagerSweep',
-            `the RPC refused the v3.2 Gateway UpdateManager logs of block ${start} as too large a range or result (${errorText(error)}), so the sweep is not complete`
-          )
-        }
         refused = refused === null || size < refused ? size : refused
         if (accepted >= refused) accepted = 0n
         span = accepted > 0n ? accepted + (refused - accepted) / 2n : size / 2n
       }
     }
-    return logs
+    if (start > to) return accepted
+
+    // Ranges are cut from a cursor as they are read, so a small cap over a long history holds no list of them;
+    // the queue holds only the ranges put back after a rate limit or split after a refusal.
+    const queue: [bigint, bigint][] = []
+    let cursor = start
+    const take = (): [bigint, bigint] | undefined => {
+      const putBack = queue.shift()
+      if (putBack !== undefined || cursor > to) return putBack
+      const end = cursor + accepted - 1n < to ? cursor + accepted - 1n : to
+      const range: [bigint, bigint] = [cursor, end]
+      cursor = end + 1n
+      return range
+    }
+    let inFlight = 0
+    let failure: unknown
+    // A worker waits rather than stops while reads are in flight, so a range one of them puts back is still read
+    // and a worker kept out by the client's limit can resume when a read ends or the limit grows back.
+    const worker = async () => {
+      while (failure === undefined) {
+        if (limiter.pause !== undefined) {
+          await limiter.pause
+          continue
+        }
+        const range = limiter.inFlight < limiter.lanes ? take() : undefined
+        if (range === undefined) {
+          if (queue.length === 0 && cursor > to && inFlight === 0) return
+          await limiter.wait()
+          continue
+        }
+        const [a, b] = range
+        const lanesAtStart = limiter.lanes
+        inFlight += 1
+        limiter.inFlight += 1
+        try {
+          const answer = await this.gatewayLogRange(a, b, () => limiter.rateLimited(own, lanesAtStart))
+          if (answer === READ_SHED) {
+            queue.unshift([a, b])
+            continue
+          }
+          limiter.answered(own)
+          if (answer !== RANGE_REFUSED) {
+            finish(a, b, answer)
+            continue
+          }
+          const middle = a + (b - a) / 2n
+          queue.unshift([a, middle], [middle + 1n, b])
+        } catch (error) {
+          failure ??= error
+        } finally {
+          inFlight -= 1
+          limiter.inFlight -= 1
+          limiter.settle()
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: GATEWAY_LOG_READS_IN_PARALLEL }, worker))
+    if (failure !== undefined) throw failure
+    return accepted
+  }
+
+  private async gatewayLogRange(
+    start: bigint,
+    end: bigint,
+    shed?: () => boolean
+  ): Promise<GatewayLog[] | typeof RANGE_REFUSED | typeof READ_SHED> {
+    const topics = [topicOf('UpdateManager(uint64,address,bool)')]
+    for (let failures = 1; ; failures++) {
+      try {
+        return await this.reader.logs({ address: this.v32.gateway, topics, fromBlock: start, toBlock: end })
+      } catch (caught) {
+        if (isLogRangeRefusal(caught)) {
+          if (end <= start) {
+            throw new MigrationInputsReadError(
+              'gatewayManagerSweep',
+              `the RPC refused the v3.2 Gateway UpdateManager logs of block ${start} as too large a range or result (${errorText(caught)}), so the sweep is not complete`
+            )
+          }
+          return RANGE_REFUSED
+        }
+        if (isRateLimit(caught) && shed?.()) return READ_SHED
+        if (failures >= LOG_READ_TRIES) {
+          throw new MigrationInputsReadError(
+            'gatewayManagerSweep',
+            `the RPC failed the v3.2 Gateway UpdateManager logs of blocks ${start} to ${end} ${failures} times in a row (${errorText(caught)}), so the sweep is not complete`
+          )
+        }
+        await sleep(LOG_RETRY_DELAY_MS * failures)
+      }
+    }
   }
 
   async hubInventory(
@@ -1253,7 +1459,8 @@ export class MigrationInputsDerivation {
   async spokeInventory(
     poolId: PoolId,
     hubClassCount: number,
-    candidates: MigrationSpokeCandidates
+    candidates: MigrationSpokeCandidates,
+    sweepGatewayLogs = true
   ): Promise<MigrationSpokeInventory> {
     const { scIds, tokens } = await this.spokeClasses(poolId, hubClassCount)
     const { assetIds, assets } = await this.registeredAssets(true, false)
@@ -1264,7 +1471,7 @@ export class MigrationInputsDerivation {
         return live
       }),
       this.liveManagers(poolId, this.v32.balanceSheet, [...candidates.managers, ...candidates.rampInstances]),
-      this.liveGatewayManagers(poolId, candidates.managers),
+      this.liveGatewayManagers(poolId, candidates.managers, sweepGatewayLogs),
     ])
     const [rotationAssets, grantedRamps, syncReserves, assetPrices, hookGrants] = await Promise.all([
       this.rotationAssets(poolId, scIds, assets, tokens),
@@ -1389,13 +1596,110 @@ export class MigrationInputsDerivation {
 }
 
 const LOG_READ_TRIES = 3
+const GATEWAY_LOG_READS_IN_PARALLEL = 8
+const RATE_LIMIT_PAUSE_MS = 1_000
+const RATE_LIMIT_PAUSE_MAX_MS = 30_000
+const RATE_LIMIT_PAUSES = 8
+const ANSWERS_BEFORE_GROWING = 50
+const GATEWAY_SWEEP_REORG_MARGIN = 256n
+const RANGE_REFUSED = Symbol('range refused')
+const READ_SHED = Symbol('read shed')
+
+type GatewayLog = { topics: HexString[]; data: HexString }
+
+/** @internal */
+export type GatewaySweepProgress = { fromBlock: bigint; readTo: bigint; logs: GatewayLog[] }
+
+/** One chain sweep's own run of rate-limit pauses, so another chain's answers do not end it. */
+type GatewayLogPauses = { inARow: number; pauseMs: number; counted?: Promise<void> }
+
+/**
+ * The parallel Gateway log reads of one client. Every chain's sweep reads through the same RPC key, which other
+ * readers of the app share too, so the sweeps together keep at most eight reads in flight, a rate limit on any of
+ * them pauses them all and halves the reads in flight at most once per pause, and the reads grow back one at a
+ * time after a run of answers.
+ */
+class GatewayLogLimiter {
+  lanes = GATEWAY_LOG_READS_IN_PARALLEL
+  inFlight = 0
+  pause: Promise<void> | undefined
+  private waiting: (() => void)[] = []
+  private answeredInARow = 0
+
+  wait(): Promise<void> {
+    return new Promise((wake) => this.waiting.push(wake))
+  }
+
+  settle() {
+    const woken = this.waiting
+    this.waiting = []
+    for (const wake of woken) wake()
+  }
+
+  /** False once the sweep's own pauses in a row run out, so the read falls back to its ordinary tries. */
+  rateLimited(own: GatewayLogPauses, lanesAtStart: number): boolean {
+    this.answeredInARow = 0
+    const counts = this.pause === undefined || own.counted !== this.pause
+    // A sweep out of pauses starts none, so the next sweep is not held by a pause no read waits on.
+    if (counts && own.inARow >= RATE_LIMIT_PAUSES) return false
+    if (this.pause === undefined) {
+      if (lanesAtStart === this.lanes && this.lanes > 1) this.lanes = Math.floor(this.lanes / 2)
+      this.pause = sleep(own.pauseMs).then(() => {
+        this.pause = undefined
+        this.settle()
+      })
+    }
+    if (counts) {
+      own.counted = this.pause
+      own.inARow += 1
+      own.pauseMs = Math.min(own.pauseMs * 2, RATE_LIMIT_PAUSE_MAX_MS)
+    }
+    return true
+  }
+
+  /** Every answer, the serial reads' included, ends its sweep's run of pauses. */
+  answered(own: GatewayLogPauses) {
+    own.inARow = 0
+    own.pauseMs = RATE_LIMIT_PAUSE_MS
+    this.answeredInARow += 1
+    if (this.answeredInARow >= ANSWERS_BEFORE_GROWING && this.lanes < GATEWAY_LOG_READS_IN_PARALLEL) {
+      this.lanes += 1
+      this.answeredInARow = 0
+      this.settle()
+    }
+  }
+}
+
+/**
+ * @internal
+ * One client's v3.2 Gateway sweeps, keyed by chain and Gateway: what each has read, the sweep running now, which
+ * a second reader of the same chain waits for and resumes from rather than reading the history twice, and the
+ * limiter every sweep's reads share.
+ */
+export class GatewaySweeps {
+  readonly progress = new Map<string, GatewaySweepProgress>()
+  readonly running = new Map<string, Promise<GatewayLog[]>>()
+  readonly limiter = new GatewayLogLimiter()
+  readonly #reported = new Map<string, MigrationGatewaySweepProgress>()
+  /** Every sweep's latest progress, replayed to a late subscriber so a page opened mid-sweep sees it. */
+  readonly progress$ = new BehaviorSubject<readonly MigrationGatewaySweepProgress[]>([])
+
+  report(key: string, progress: MigrationGatewaySweepProgress) {
+    this.#reported.set(key, progress)
+    this.progress$.next([...this.#reported.values()])
+  }
+}
 const LOG_RETRY_DELAY_MS = 500
 const RATE_LIMITED = /rate.?limit|too many requests|\b429\b/i
 const RANGE_OR_RESULT_LIMIT =
   /block range|range (is )?too|range limit|blocks? (range )?exceed|more than \d|too many (results|logs|blocks)|response size|result window|limited to/i
 
+// viem puts the request URL in its HTTP errors, and an RPC URL can carry the provider key.
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  return (error instanceof Error ? error.message : String(error)).replace(
+    /\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi,
+    '<rpc url>'
+  )
 }
 
 function errorChain(error: unknown): { code?: unknown; message: string }[] {
@@ -1406,10 +1710,13 @@ function errorChain(error: unknown): { code?: unknown; message: string }[] {
   return chain
 }
 
+function isRateLimit(error: unknown): boolean {
+  return errorChain(error).some(({ code, message }) => code === 429 || RATE_LIMITED.test(message))
+}
+
 function isLogRangeRefusal(error: unknown): boolean {
-  const chain = errorChain(error)
-  if (chain.some(({ code, message }) => code === 429 || RATE_LIMITED.test(message))) return false
-  return chain.some(({ code, message }) => code === -32005 || RANGE_OR_RESULT_LIMIT.test(message))
+  if (isRateLimit(error)) return false
+  return errorChain(error).some(({ code, message }) => code === -32005 || RANGE_OR_RESULT_LIMIT.test(message))
 }
 
 /** @internal */

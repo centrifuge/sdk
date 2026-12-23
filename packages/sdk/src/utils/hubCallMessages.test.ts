@@ -115,6 +115,15 @@ describe('hubCallMessages', () => {
       })
     })
 
+    it('reads a managerCall to a contract on the hub chain as sending no message, and one to a spoke as one', () => {
+      const call = (centrifugeId: number) =>
+        hubCall('managerCall', [pool33Id.raw, centrifugeId, addressToBytes32(who), '0x', 0n, 0n, signer])
+      expect(messagesOf(call(HUB))).to.deep.equal({})
+      expect(messagesOf(call(SPOKE))).to.deep.equal({
+        [SPOKE]: [messageV3_3(MessageTypeV3_3.ManagerCallFromHub, pool33Id)],
+      })
+    })
+
     it('adds the extra gas of a managerCall only when it is more than zero', () => {
       const call = (extraGasLimit: bigint) =>
         hubCall('managerCall', [pool33Id.raw, SPOKE, addressToBytes32(who), '0x', extraGasLimit, 0n, signer])

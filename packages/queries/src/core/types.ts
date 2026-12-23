@@ -263,16 +263,12 @@ export interface RampAssetRef {
  * Field for field the frozen SDK shape `OffRampAddressRow` (`sdk-types.ts`);
  * backs `onOffRampManager.receivers()`.
  *
- * `isEnabled` is NOT carried, even though `chain_v1.off_ramp_address` has the
- * column and the parity doc selects it. The frozen shape does not declare it
- * and the SDK's `receivers()` does not read it, so adding it would widen the
- * REST body past what public mode returns for the same call. A caller who wants
- * disabled receivers filtered has to say so as a parameter, which no SDK method
- * asks for today.
+ * `chain_v1.off_ramp_address.is_enabled` is nullable; a null reads as `false`.
  */
 export interface OffRampAddress {
   assetAddress: string;
   receiverAddress: string;
+  isEnabled: boolean;
   asset: RampAssetRef | null;
 }
 
@@ -280,9 +276,8 @@ export interface OffRampAddress {
  * One off-ramp relayer of a share class on one network (issue #34).
  *
  * Field for field the frozen SDK shape `OffRampRelayerRow` (`sdk-types.ts`);
- * backs `onOffRampManager.relayers()`. Here `isEnabled` IS part of the frozen
- * shape — the SDK returns the rows verbatim and the caller decides — so it is
- * carried, unlike on {@link OffRampAddress}.
+ * backs `onOffRampManager.relayers()`. The SDK returns the rows verbatim,
+ * `isEnabled` included, and the caller decides.
  */
 export interface OffRampRelayer {
   address: string;
@@ -880,7 +875,7 @@ export type ManagerCrosschainProgress = "CanManage" | "CanNotManage";
  * a real and common projection state — a manager whose grants were all revoked
  * — and is returned as-is rather than filtered: the read endpoint serves the
  * projected rows and consumers filter by the flag they care about, which is
- * what `pool.poolManagers()` (`isHubManager`) and `pool.balanceSheetManagers()`
+ * what `pool.poolManagers()` (`isHubManager`) and `pool.spokeManagers()`
  * (`isBalancesheetManager`) do entity-side.
  */
 export interface PoolManager {
@@ -894,7 +889,7 @@ export interface PoolManager {
    * confirmed on the spoke; `null` once settled.
    *
    * Distinct from `isBalancesheetManager`, which is the CONFIRMED state. The
-   * SDK's `balanceSheetManagerStatus()` surfaces both so an operator can see a
+   * SDK's `spokeManagerStatus()` surfaces both so an operator can see a
    * change in transit, while `isBalanceSheetManager()` — the actual
    * authorization check — reads only the confirmed flag.
    */
@@ -1356,6 +1351,38 @@ export interface InvestorOrderHistory {
   items: InvestorOrderHistoryItem[];
 }
 
+export type MembershipChangeKind = "member" | "freeze" | "unfreeze";
+
+export type MembershipChangeSource = "hub" | "hook";
+
+export interface MembershipChangeItem {
+  id: string;
+  at: string;
+  kind: MembershipChangeKind;
+  validUntil: string | null;
+  source: MembershipChangeSource;
+  sender: string | null;
+  tokenId: string;
+  centrifugeId: string;
+  address: string;
+  txHash: string;
+}
+
+export interface InvestorMembershipChanges {
+  items: MembershipChangeItem[];
+}
+
+export interface PoolMembershipChangeItem extends MembershipChangeItem {
+  poolId: string;
+  projectedSeq: string;
+}
+
+export interface MembershipChangesSince {
+  items: PoolMembershipChangeItem[];
+  lastSeq: string | null;
+  mayHoldMore: boolean;
+}
+
 export type PoolActivityAction =
   "nav_updated" | "orders_approved" | "orders_issued" | "orders_revoked";
 
@@ -1542,6 +1569,28 @@ export interface HoldingEscrowSnapshot {
 }
 
 /**
+ * An investor account whose shares the hub executed and that has not claimed
+ * them all on that network: one row per pool, token, network and account.
+ */
+export interface UnclaimedDeposit {
+  poolId: string;
+  tokenId: string;
+  centrifugeId: string;
+  /** Lower-cased. */
+  account: string;
+  /** ISO time of the earliest `DEPOSIT_CLAIMABLE` row in the window. */
+  claimableAt: string;
+}
+
+/** Where a page of {@link UnclaimedDeposit} ended: the key of its last row. */
+export interface UnclaimedDepositKey {
+  poolId: string;
+  tokenId: string;
+  centrifugeId: string;
+  account: string;
+}
+
+/**
  * The highest `(createdAtBlock, createdAtTxHash, createdAtLogIndex)` tuple of
  * a ledger table — the ingestion watermark head. Null when the table is
  * empty. Consumers compare their stored cursor against this to detect a
@@ -1577,6 +1626,18 @@ export interface SnapshotWatermark {
   triggerBlockNumber: number;
   trigger: string;
   rowKey: string;
+}
+
+/**
+ * One share token of a pool on one network where it is active: what a
+ * per-token, per-network setting (a bot workflow) is keyed by, and the address
+ * its hook is read from.
+ */
+export interface PoolToken {
+  tokenId: string;
+  symbol: string | null;
+  centrifugeId: string;
+  address: string;
 }
 
 /** Share-token display metadata (ingestion token-meta cache). */

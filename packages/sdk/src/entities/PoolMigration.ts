@@ -1,6 +1,7 @@
-import { catchError, combineLatest, defer, map, of, switchMap } from 'rxjs'
+import { catchError, combineLatest, defer, firstValueFrom, map, of, switchMap } from 'rxjs'
 import type { Observable } from 'rxjs'
 import {
+  ABIS_V3_3,
   BuilderArgumentMismatchError,
   deriveSpokeGateState,
   getMessageId,
@@ -8,6 +9,7 @@ import {
   MIGRATION_STEP,
   migrationBuilders,
   migrationStepName,
+  onboardSpokeMessages,
   resolveMigrationChain,
   resolveMigrationContext,
   UnknownDeploymentError,
@@ -32,12 +34,13 @@ import type { Centrifuge } from '../Centrifuge.js'
 import type { ChainEnvironment } from '@centrifuge/protocol'
 import { BaseError, ContractFunctionRevertedError, encodeFunctionData, type Abi } from 'viem'
 import type { HexString } from '../types/index.js'
-import { MessageTypeV3_3, messageV3_3, type MessageTypeWithSubType } from '../types/transaction.js'
+import { MessageTypeV3_3, messageV3_3, type MessageTypeWithSubType, type MessageV3_3 } from '../types/transaction.js'
 import { Balance } from '../utils/BigInt.js'
 import { AssetId, PoolId, type CentrifugeId } from '../utils/types.js'
 import type { Pool } from './Pool.js'
 import type { ShareClass } from './ShareClass.js'
 import { assetDecimalsByAssetId } from '../utils/assetDecimals.js'
+import { requireContract } from '../utils/protocolVersion.js'
 import { protocolErrorName } from '../utils/protocolErrors.js'
 
 export type MigrationStepLanding = 'landed' | 'parked' | 'dropped' | 'inFlight' | 'underpaid' | 'unmatched'
@@ -778,11 +781,71 @@ export function migrationOperationChain(poolId: PoolId, operation: MigrationOper
   }
 }
 
+/**
+ * The batch one onboard slice sends toward its spoke, each message with the extra gas the Gateway charges for.
+ * `pricedScIds` are the classes whose share price the hub notifies; without it every class counts.
+ */
+export function onboardSliceMessages(
+  poolId: PoolId,
+  input: RelayOnboardSpokeArgs['input'],
+  pricedScIds?: readonly string[]
+): MessageV3_3[] {
+  return onboardSpokeMessages(poolId.raw.toString(), input, pricedScIds).map(({ poolId: _, ...message }) => ({
+    ...message,
+    poolId,
+  }))
+}
+
+/** The classes whose v3.3 hub price was computed: `executeOnboardSpoke` sends a share price notify for those only. */
+export async function onboardPricedScIds(
+  client: { readContract: (call: any) => Promise<unknown> },
+  shareClassManager: HexString,
+  poolId: PoolId,
+  scIds: readonly string[]
+): Promise<string[]> {
+  const computed = await Promise.all(
+    scIds.map(async (scId) => {
+      const [, computedAt] = (await client.readContract({
+        address: shareClassManager,
+        abi: ABIS_V3_3.ShareClassManager,
+        functionName: 'pricePoolPerShare',
+        args: [poolId.raw, scId],
+      })) as readonly [bigint, bigint]
+      return computedAt !== 0n
+    })
+  )
+  return scIds.filter((_, index) => computed[index])
+}
+
+/** The priced classes `migrationOperationMessages` needs: read on the hub for a remote onboard slice, none otherwise. */
+export async function migrationPricedScIds(
+  root: Centrifuge,
+  client: { readContract: (call: any) => Promise<unknown> },
+  poolId: PoolId,
+  operation: MigrationOperation
+): Promise<string[] | undefined> {
+  if (operation.name !== 'relayOnboardSpoke' || operation.args.centrifugeId === poolId.centrifugeId) return undefined
+  return hubPricedScIds(root, client, poolId, operation.args.input.scIds)
+}
+
+/** `onboardPricedScIds` against the pool's v3.3 hub `ShareClassManager`. */
+export async function hubPricedScIds(
+  root: Centrifuge,
+  client: { readContract: (call: any) => Promise<unknown> },
+  poolId: PoolId,
+  scIds: readonly string[]
+): Promise<string[]> {
+  if (scIds.length === 0) return []
+  const ctx = await firstValueFrom(root.protocolContext({ centrifugeId: poolId.centrifugeId, protocolVersion: '3.3' }))
+  return onboardPricedScIds(client, requireContract(ctx, 'shareClassManager'), poolId, scIds)
+}
+
 /** The cross-chain relays the operation pays for, keyed by destination. */
 export function migrationOperationMessages(
   poolId: PoolId,
   operation: MigrationOperation,
-  armedSpokes: readonly CentrifugeId[] = []
+  armedSpokes: readonly CentrifugeId[] = [],
+  pricedScIds?: readonly string[]
 ): Record<CentrifugeId, MessageTypeWithSubType[]> {
   const relay = (): MessageTypeWithSubType => messageV3_3(MessageTypeV3_3.ManagerCallFromHub, poolId)
   const toward = (ids: readonly CentrifugeId[]) =>
@@ -793,8 +856,11 @@ export function migrationOperationMessages(
     case 'relayFreeze':
     case 'relayAbort':
     case 'relayOffboard':
-    case 'relayOnboardSpoke':
       return toward([operation.args.centrifugeId])
+    case 'relayOnboardSpoke': {
+      const id = operation.args.centrifugeId
+      return id === poolId.centrifugeId ? {} : { [id]: onboardSliceMessages(poolId, operation.args.input, pricedScIds) }
+    }
     case 'activate':
       return toward(operation.args.spokeCentrifugeIds)
     case 'onboardHub':

@@ -6,6 +6,7 @@ import {
   Log,
   RpcLog,
   withRetry,
+  zeroHash,
   type Abi,
   type TransactionReceipt,
 } from 'viem'
@@ -209,6 +210,10 @@ export async function* wrapTransaction(
   OperationConfirmedStatus | OperationOutOfPolicyStatus | undefined
 > {
   const data = Array.isArray(data_) ? data_ : [data_]
+  if (ctx.plan) {
+    ctx.plan.push({ title, centrifugeId: ctx.centrifugeId })
+    return undefined
+  }
   if (ctx.isBatching) {
     yield {
       contract,
@@ -355,9 +360,13 @@ export async function* sendCallsInOrder(
   title: string,
   ctx: TransactionContext,
   calls: OrderedCall[]
-): AsyncGenerator<OperationStatus, OperationConfirmedStatus | OperationOutOfPolicyStatus> {
+): AsyncGenerator<OperationStatus, OperationConfirmedStatus | OperationOutOfPolicyStatus | undefined> {
   if (calls.length === 0) throw new Error('No calls to send')
   assertNotBatching(title, ctx)
+  if (ctx.plan) {
+    for (const call of calls) ctx.plan.push({ title: call.title, centrifugeId: ctx.centrifugeId })
+    return undefined
+  }
 
   const outOfPolicy = await outOfPolicyStatus(title, ctx, orderedPolicyCalls(calls))
   if (outOfPolicy) {
@@ -519,6 +528,10 @@ export async function* doTransaction(
   transactionCallback: () => Promise<HexString>
 ): AsyncGenerator<OperationStatus, OperationConfirmedStatus> {
   const id = Math.random().toString(36).substring(2)
+  if (ctx.plan) {
+    ctx.plan.push({ title, centrifugeId: ctx.centrifugeId })
+    return plannedConfirmation(id, title)
+  }
   yield { id, type: 'SigningTransaction', title }
   const hash = await transactionCallback()
   yield { id, type: 'TransactionPending', title, hash }
@@ -535,6 +548,22 @@ export async function* doTransaction(
   const result = { id, type: 'TransactionConfirmed', title, hash, receipt } as const
   yield result
   return result
+}
+
+/**
+ * What a planned send returns in place of its confirmation. Nothing was sent, so a write that reads the receipt to
+ * build its next transaction cannot be planned, and says so.
+ */
+function plannedConfirmation(id: string, title: string): OperationConfirmedStatus {
+  return {
+    id,
+    type: 'TransactionConfirmed',
+    title,
+    hash: zeroHash,
+    get receipt(): never {
+      throw new Error(`"${title}" is planned, not sent: a write that reads its receipt cannot be planned`)
+    },
+  }
 }
 
 /** Whether the signing address is a Safe proxy. */

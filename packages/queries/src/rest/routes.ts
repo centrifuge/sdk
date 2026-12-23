@@ -84,7 +84,8 @@ export type RestRouteTable = {
  *   `@centrifuge/protocol`. `hubSharePricesReport` and `sharePriceUpdates`
  *   sit here too: backend mode delegates them to the graphql adapter per
  *   entry, like every unrouted entry, and the NAV vertical has no endpoint for
- *   the hub `token_snapshot` rows.
+ *   the hub `token_snapshot` rows. `holdingEscrowDailySnapshots` likewise: the
+ *   holdings vertical has no endpoint for `holding_escrow_snapshot` rows.
  *
  * Exhaustive over the catalogue: adding an entry without classifying it is a
  * compile error, so which entries still fall back — and which vertical
@@ -110,11 +111,15 @@ export const REST_ROUTE_OWNERS: Record<SdkQueryName, RestRouteOwner> = {
   // Holdings: assets, holdings and their escrows.
   assetRegistrations: "holdings",
   holdingEscrows: "holdings",
+  // No REST endpoint serves an escrow's chain_v1 snapshots, so it falls back to GraphQL.
+  holdingEscrowDailySnapshots: "public-api",
   // Vaults.
   allVaults: "vaults",
   // Pool access: on-chain managers, adapters, crosschain messages.
   poolAdapters: "pool-access",
   poolManagers: "pool-access",
+  // No REST endpoint reads one address's roles across pools, so it falls back to GraphQL.
+  poolManagersByAddress: "public-api",
   crosschainMessages: "pool-access",
   crosschainMessage: "pool-access",
   // Migration reads (backend#600): served by public-api by decision, like
@@ -127,6 +132,10 @@ export const REST_ROUTE_OWNERS: Record<SdkQueryName, RestRouteOwner> = {
   // Policy and authorization reads: no REST endpoint exists for these tables, so they fall back to GraphQL.
   poolAuthorizationEvents: "public-api",
   hubPolicies: "public-api",
+  // No REST endpoint serves the OnchainPM execution log, so it falls back to GraphQL.
+  onchainPmExecutions: "public-api",
+  // No REST endpoint reads every pool's share classes and orders at once, so it falls back to GraphQL.
+  poolSummaries: "public-api",
   // NAV: the two snapshot-backed reports.
   sharePricesReport: "nav",
   shareYieldsReport: "nav",
@@ -143,6 +152,8 @@ export const REST_ROUTE_OWNERS: Record<SdkQueryName, RestRouteOwner> = {
   tokenInstancePosition: "investors",
   investorPortfolioSources: "investors",
   investorTransactions: "investors",
+  // No REST endpoint lists a share class's transactions, so it falls back to GraphQL.
+  tokenTransactions: "public-api",
   // Orders: epoch and per-investor order state.
   epochInvestOrders: "orders",
   closedInvestOrders: "orders",
@@ -579,9 +590,19 @@ function navSeriesPath(
   segment: "prices" | "yields",
   tokenIds: readonly string[],
   limit: number,
+  page: { offset?: number; from?: string; to?: string } = {},
 ): string {
   const { poolId, scId } = navSeriesScope(entry, tokenIds);
   const query = new URLSearchParams({ limit: String(limit) });
+  if (page.offset !== undefined) {
+    query.set("offset", String(page.offset));
+  }
+  if (page.from !== undefined) {
+    query.set("from", page.from);
+  }
+  if (page.to !== undefined) {
+    query.set("to", page.to);
+  }
   if (scId !== undefined) {
     query.set("scId", scId);
   }
@@ -1121,8 +1142,8 @@ export const REST_ROUTES: RestRouteTable = {
   // `Centrifuge.adapters()`/`globalAdapters()` are `MultiAdapter` CONTRACT
   // reads (`_readMultiAdapter`), which a REST read may not do because reads
   // never touch the chain server-side; and `isPoolManager()`,
-  // `isBalanceSheetManager()`, `balanceSheetManagers()` and
-  // `balanceSheetManagerStatus()` are entity-side filters over `poolManagers`,
+  // `isBalanceSheetManager()`, `spokeManagers()` and
+  // `spokeManagerStatus()` are entity-side filters over `poolManagers`,
   // which is why the endpoint serves the whole projected row rather than any
   // one method's filtered shape.
   poolManagers: {
@@ -1273,8 +1294,12 @@ export const REST_ROUTES: RestRouteTable = {
   // substituting "0", because a zero share price propagated to a spoke marks
   // every holder's position worthless.
   sharePricesReport: {
-    path: ({ tokenIds, limit }) =>
-      navSeriesPath("sharePricesReport", "prices", tokenIds, limit),
+    path: ({ tokenIds, limit, offset, from, to }) =>
+      navSeriesPath("sharePricesReport", "prices", tokenIds, limit, {
+        offset,
+        from,
+        to,
+      }),
     // The endpoint's row IS `SharePriceSnapshot`, declared field for field
     // against what the SDK's api-v3 document selects (`tokenId`, `timestamp`,
     // `totalIssuance`, `tokenPrice`, `triggerChainId`), so nothing is renamed,

@@ -25,7 +25,20 @@ import {
   type MigrationSpokeCandidates,
   type MigrationSpokeInputs,
   type MigrationSpokeInventory,
+  GatewaySweeps,
 } from './MigrationInputs.js'
+
+const gatewaySweeps = new WeakMap<Centrifuge, GatewaySweeps>()
+
+/** @internal */
+export function gatewaySweepsOf(root: Centrifuge): GatewaySweeps {
+  let sweeps = gatewaySweeps.get(root)
+  if (!sweeps) {
+    sweeps = new GatewaySweeps()
+    gatewaySweeps.set(root, sweeps)
+  }
+  return sweeps
+}
 
 /** @internal */
 export async function gatewayDeployedAt(
@@ -148,7 +161,8 @@ async function spokeDerivation(
     ctx.contractAbis,
     centrifugeId,
     { ...options, migration: options.migration ?? migrationFacadeOf(centrifugeId, root.config.environment)?.address },
-    await gatewayDeployedAt(root, centrifugeId, v32.gateway)
+    await gatewayDeployedAt(root, centrifugeId, v32.gateway),
+    gatewaySweepsOf(root)
   )
 }
 
@@ -167,11 +181,11 @@ export async function restoredSpokeInventory(
   classCount: number,
   candidates: MigrationSpokeCandidates
 ): Promise<MigrationSpokeInventory> {
-  const inventory = await derivation.spokeInventory(poolId, classCount, candidates)
   const migration = derivation.options.migration
-  if (!migration) return inventory
+  if (!migration) return derivation.spokeInventory(poolId, classCount, candidates)
   const records = new MigrationRecords(derivation.reader, migration, poolId)
   const phase = await records.spokePhase()
+  const inventory = await derivation.spokeInventory(poolId, classCount, candidates, phase < SPOKE_PHASE.offboarded)
   if (phase < SPOKE_PHASE.frozen) return inventory
   return records.restoreOffboarded(derivation, inventory, phase)
 }

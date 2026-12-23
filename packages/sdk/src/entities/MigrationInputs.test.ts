@@ -1,5 +1,6 @@
 import { ABIS_V3_2 } from '@centrifuge/protocol'
 import { expect } from 'chai'
+import { firstValueFrom } from 'rxjs'
 import sinon from 'sinon'
 import {
   BaseError,
@@ -12,6 +13,9 @@ import {
 import type { HexString } from '../types/index.js'
 import { AssetId, PoolId, ShareClassId } from '../utils/types.js'
 import {
+  GatewaySweeps,
+  type MigrationGatewaySweepProgress,
+  type MigrationInputsOptions,
   MigrationInputsDerivation,
   MigrationInputsReadError,
   type MigrationInputsReader,
@@ -651,7 +655,8 @@ describe('MigrationInputsDerivation', () => {
     })
 
     const withFakeTimers = async <T>(run: () => Promise<T>): Promise<T> => {
-      const clock = sinon.useFakeTimers()
+      // rxjs schedules on setInterval: faking it here strands another test's scheduler interval after restore()
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       try {
         const settled = run().then(
           (value) => ({ value }),
@@ -661,6 +666,24 @@ describe('MigrationInputsDerivation', () => {
         const outcome = await settled
         if ('error' in outcome) throw outcome.error
         return outcome.value
+      } finally {
+        clock.restore()
+      }
+    }
+
+    // Fake setTimeout time moved on in steps while the reads, which answer on real setImmediate ticks, run.
+    const withPacedTime = async <T>(run: () => Promise<T>): Promise<T> => {
+      const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      let done = false
+      const running = run().finally(() => {
+        done = true
+      })
+      try {
+        while (!done) {
+          await new Promise((resolve) => setImmediate(resolve))
+          await clock.tickAsync(250)
+        }
+        return await running
       } finally {
         clock.restore()
       }
@@ -693,7 +716,7 @@ describe('MigrationInputsDerivation', () => {
       })
     })
 
-    it('refuses with the RPC error, not a range cap, when a log read keeps failing for another reason', async () => {
+    it('refuses with the RPC error, not a range cap, after eight pauses and the ordinary three tries of a read that keeps failing', async () => {
       const { d, reader } = sweepWorld({}, () => {
         throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
       })
@@ -701,7 +724,7 @@ describe('MigrationInputsDerivation', () => {
         withFakeTimers(() => d.spokeInventory(POOL, 1, candidates)),
         /failed the v3.2 Gateway UpdateManager logs of blocks 40 to 100 3 times in a row \(Too Many Requests/
       )
-      expect(reader.logsRequested).to.have.length(3)
+      expect(reader.logsRequested).to.have.length(8 + 3)
     })
 
     it('reads a -32005 error, or one whose cause names a range limit, as a range refusal and narrows the range', async () => {
@@ -719,6 +742,470 @@ describe('MigrationInputsDerivation', () => {
           true
         )
       }
+    })
+
+    const chainSweep = (
+      head: bigint,
+      logScript: (input: LogRequest) => Log[] | Promise<Log[]>,
+      sweeps = new GatewaySweeps(),
+      options: MigrationInputsOptions = {},
+      centrifugeId: number = SPOKE
+    ) => {
+      const reader = scripted(
+        { manager: (_, [, who]) => live.some((manager) => same(manager, who as HexString)) },
+        head
+      )
+      reader.logs = async (input) => {
+        reader.logsRequested.push(input)
+        return logScript(input)
+      }
+      reader.hasCode = async (_, at) => at >= DEPLOYED
+      const d = new MigrationInputsDerivation(
+        reader,
+        v32,
+        v33,
+        ABIS_V3_2 as any,
+        centrifugeId,
+        options,
+        DEPLOYED,
+        sweeps
+      )
+      return { d, reader, sweeps, progress: sweeps.progress }
+    }
+    const placedAt =
+      (cap: bigint, placed: { block: bigint; log: Log }[]) =>
+      ({ fromBlock, toBlock = 0n }: LogRequest) => {
+        if (toBlock - fromBlock + 1n > cap) throw new Error('block range too large')
+        return placed.filter(({ block }) => block >= fromBlock && block <= toBlock).map(({ log }) => log)
+      }
+    const covered = (requests: LogRequest[], cap: bigint) =>
+      requests
+        .filter(({ fromBlock, toBlock = 0n }) => toBlock - fromBlock + 1n <= cap)
+        .sort((a, b) => (a.fromBlock < b.fromBlock ? -1 : 1))
+
+    it('keeps the sweep of a chain for the next pre-check, which reads only the blocks after the saved one', async () => {
+      const logs = placedAt(1_000_000n, [
+        { block: 41n, log: gatewayLogs[0]! },
+        { block: 15_000n, log: gatewayLogs[1]! },
+      ])
+      const first = chainSweep(10_000n, logs)
+      expect((await first.d.gatewayManagerSweep(POOL)).managers).to.deep.equal([indexedManager])
+      const second = chainSweep(20_000n, logs, first.sweeps)
+      expect((await second.d.gatewayManagerSweep(POOL)).managers).to.deep.equal([indexedManager, logOnly])
+      expect(
+        second.reader.logsRequested.map(({ fromBlock }) => fromBlock).sort((a, b) => (a < b ? -1 : 1))[0]
+      ).to.equal(10_000n - 256n + 1n)
+    })
+
+    it('reads the last 256 blocks under the head again on the next run, so a reorganised block is not trusted', async () => {
+      const first = chainSweep(10_000n, () => [])
+      await first.d.gatewayManagerSweep(POOL)
+      expect([...first.progress.values()][0]!.readTo).to.equal(10_000n - 256n)
+    })
+
+    it('resumes a sweep that failed from the last block it read in order, without a gap', async () => {
+      const cap = 1_000n
+      const placed = [
+        { block: 45_000n, log: gatewayLogs[1]! },
+        { block: 60_000n, log: gatewayLogs[0]! },
+      ]
+      const read = placedAt(cap, placed)
+      const first = chainSweep(100_000n, (input) => {
+        if (input.toBlock! >= 50_000n && input.toBlock! - input.fromBlock + 1n <= cap)
+          throw new Error('request timed out')
+        return read(input)
+      })
+      await rejects(
+        withFakeTimers(() => first.d.gatewayManagerSweep(POOL)),
+        /request timed out/
+      )
+      const saved = [...first.progress.values()][0]!.readTo
+      expect(saved > 40_000n && saved < 50_000n).to.equal(true)
+      const second = chainSweep(100_000n, read, first.sweeps)
+      expect((await second.d.gatewayManagerSweep(POOL)).managers).to.deep.equal([logOnly, indexedManager])
+      expect(covered(second.reader.logsRequested, cap)[0]!.fromBlock).to.equal(saved + 1n)
+    })
+
+    it('reads the ranges in parallel once the cap is known, every block exactly once and the logs in block order', async () => {
+      const cap = 10_000n
+      const head = 1_000_000n
+      const read = placedAt(cap, [
+        { block: 900_000n, log: gatewayLogs[0]! },
+        { block: 50n, log: gatewayLogs[1]! },
+      ])
+      let inFlight = 0
+      let most = 0
+      const { d, reader } = chainSweep(head, async (input) => {
+        inFlight += 1
+        most = Math.max(most, inFlight)
+        await new Promise((resolve) => setImmediate(resolve))
+        inFlight -= 1
+        return read(input)
+      })
+      expect((await d.gatewayManagerSweep(POOL)).managers).to.deep.equal([logOnly, indexedManager])
+      expect(most).to.equal(8)
+      const ranges = covered(reader.logsRequested, cap)
+      expect(ranges[0]!.fromBlock).to.equal(DEPLOYED)
+      ranges.slice(1).forEach((range, i) => expect(range.fromBlock).to.equal(ranges[i]!.toBlock! + 1n))
+      expect(ranges[ranges.length - 1]!.toBlock).to.equal(head)
+    })
+
+    it('still reads a range put back by a rate limit after the other reads ran out of work', async () => {
+      const cap = 1_000n
+      const settled = DEPLOYED + 16n * cap - 1n
+      // The cap is learnt on the first 1,000 blocks. The seventh parallel read of the sweep (lane 6) and the ninth
+      // of the read of the last blocks (lane 8) answer 429 once, after every other read has run out of work.
+      const late = new Set([DEPLOYED + 7_000n, DEPLOYED + 16_000n])
+      const read = placedAt(cap, [{ block: DEPLOYED + 16_100n, log: gatewayLogs[1]! }])
+      const { d } = chainSweep(settled + 256n, async (input) => {
+        const limited = input.toBlock! - input.fromBlock + 1n <= cap && late.delete(input.fromBlock)
+        for (let tick = 0; tick < (limited ? 20 : 1); tick++) await new Promise((resolve) => setImmediate(resolve))
+        if (limited) throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+        return read(input)
+      })
+      expect((await withPacedTime(() => d.gatewayManagerSweep(POOL))).managers).to.deep.equal([logOnly])
+      expect(late.size).to.equal(0)
+    })
+
+    it('refuses a sweep whose reads did not reach the read block, instead of returning the logs it has', async () => {
+      const { d } = chainSweep(10_000n, placedAt(1_000_000n, []))
+      sinon.stub(d as any, 'scanGatewayLogs').resolves(1_000n)
+      try {
+        await rejects(
+          d.gatewayManagerSweep(POOL),
+          /read without a gap from block 40 to 39 only, not to the read block 10000/
+        )
+      } finally {
+        sinon.restore()
+      }
+    })
+
+    it('reads fewer ranges at once after a rate limit instead of stopping the check, every block still read once', async () => {
+      const cap = 10_000n
+      const head = 1_000_000n
+      const read = placedAt(cap, [{ block: 900_000n, log: gatewayLogs[0]! }])
+      let inFlight = 0
+      let limited = 0
+      const { d, reader } = chainSweep(head, async (input) => {
+        inFlight += 1
+        try {
+          await new Promise((resolve) => setImmediate(resolve))
+          if (inFlight > 2 && input.toBlock! - input.fromBlock + 1n <= cap) {
+            limited += 1
+            throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+          }
+          return read(input)
+        } finally {
+          inFlight -= 1
+        }
+      })
+      expect((await withPacedTime(() => d.gatewayManagerSweep(POOL))).managers).to.deep.equal([indexedManager])
+      expect(limited).to.be.greaterThan(0)
+      const answered = covered(reader.logsRequested, cap).filter(
+        (range, i, all) => all.findIndex((other) => other.fromBlock === range.fromBlock) === i
+      )
+      answered.slice(1).forEach((range, i) => expect(range.fromBlock).to.equal(answered[i]!.toBlock! + 1n))
+      expect(answered[answered.length - 1]!.toBlock).to.equal(head)
+    })
+
+    it('reports each chain sweep on the client as it advances without a gap, ending done at the head it read at', async () => {
+      const { d, sweeps } = chainSweep(100_000n, placedAt(1_000n, []))
+      const seen: MigrationGatewaySweepProgress[] = []
+      const subscription = sweeps.progress$.subscribe((all) => seen.push(...all))
+      await d.gatewayManagerSweep(POOL)
+      subscription.unsubscribe()
+      const mine = seen.filter((progress) => progress.centrifugeId === SPOKE)
+      expect(mine[0]).to.deep.equal({
+        centrifugeId: SPOKE,
+        fromBlock: DEPLOYED,
+        readTo: DEPLOYED - 1n,
+        head: 100_000n,
+        status: 'reading',
+      })
+      mine.slice(1, -1).forEach((progress, i) => expect(progress.readTo > mine[i]!.readTo).to.equal(true))
+      expect(mine[mine.length - 1]).to.include({ readTo: 100_000n, status: 'done' })
+    })
+
+    it('gives a page that subscribes mid-sweep the progress so far at once, whichever read started the sweep', async () => {
+      let reads = 0
+      let late: readonly MigrationGatewaySweepProgress[] | undefined
+      const { d, sweeps } = chainSweep(100_000n, async (input) => {
+        if (++reads === 40) late = await firstValueFrom(sweeps.progress$)
+        return placedAt(1_000n, [])(input)
+      })
+      await d.gatewayManagerSweep(POOL)
+      expect(late).to.have.length(1)
+      expect(late![0]).to.include({ centrifugeId: SPOKE, status: 'reading' })
+      expect(late![0]!.readTo > DEPLOYED).to.equal(true)
+    })
+
+    it('reports a sweep that failed as failed, at the last block it read in order', async () => {
+      const { d, sweeps } = chainSweep(100_000n, (input) => {
+        if (input.toBlock! - input.fromBlock + 1n > 1_000n) throw new Error('block range too large')
+        if (input.fromBlock >= 50_000n) throw new Error('request timed out')
+        return []
+      })
+      await rejects(
+        withFakeTimers(() => d.gatewayManagerSweep(POOL)),
+        /request timed out/
+      )
+      const [failed] = sweeps.progress$.getValue()
+      expect(failed).to.include({ centrifugeId: SPOKE, status: 'failed' })
+      // the last range that starts before block 50,000 is still read, so the edge is within one cap past it
+      expect(failed!.readTo >= 50_000n - 1n && failed!.readTo < 50_000n + 1_000n).to.equal(true)
+    })
+
+    it('waits for a sweep of the same chain already running and reads only the blocks after it, not the history again', async () => {
+      const slow = async (input: LogRequest) => {
+        await new Promise((resolve) => setImmediate(resolve))
+        return placedAt(1_000n, [{ block: 50_000n, log: gatewayLogs[0]! }])(input)
+      }
+      const first = chainSweep(100_000n, slow)
+      const second = chainSweep(100_000n, slow, first.sweeps)
+      const [a, b] = await Promise.all([first.d.gatewayManagerSweep(POOL), second.d.gatewayManagerSweep(POOL)])
+      expect(a.managers).to.deep.equal([indexedManager])
+      expect(b.managers).to.deep.equal([indexedManager])
+      expect(second.reader.logsRequested.every(({ fromBlock }) => fromBlock > 100_000n - 256n)).to.equal(true)
+    })
+
+    it('pauses the sweeps of every chain on the client after a rate limit on one, since they share the RPC key', async () => {
+      const cap = 1_000n
+      const head = DEPLOYED + 256n * cap - 1n + 256n
+      const sweeps = new GatewaySweeps()
+      let limitedAt: 'never' | 'pausing' | 'resumed' = 'never'
+      let otherReadsInPause = 0
+      const chain = (limit: boolean) => async (input: LogRequest) => {
+        const inParallel = input.toBlock! - input.fromBlock + 1n <= cap && input.fromBlock >= DEPLOYED + cap
+        if (inParallel && limit && limitedAt === 'pausing') limitedAt = 'resumed'
+        if (inParallel && !limit && limitedAt === 'pausing') otherReadsInPause += 1
+        await new Promise((resolve) => setImmediate(resolve))
+        if (inParallel && limit && input.fromBlock === DEPLOYED + 30n * cap && limitedAt === 'never') {
+          limitedAt = 'pausing'
+          throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+        }
+        return placedAt(cap, [])(input)
+      }
+      const limited = chainSweep(head, chain(true), sweeps, {}, SPOKE)
+      const other = chainSweep(head, chain(false), sweeps, {}, SPOKE + 1)
+      await withPacedTime(() => Promise.all([limited.d.gatewayManagerSweep(POOL), other.d.gatewayManagerSweep(POOL)]))
+      expect(limitedAt).to.equal('resumed')
+      // Once the pause ends, each of the other chain's reads in flight may start one read before this chain's next
+      expect(otherReadsInPause).to.be.at.most(8)
+    })
+
+    it('keeps at most eight reads in flight across every chain swept at once, since they share the RPC key', async () => {
+      const sweeps = new GatewaySweeps()
+      let inFlight = 0
+      let most = 0
+      const read = async (input: LogRequest) => {
+        inFlight += 1
+        most = Math.max(most, inFlight)
+        await new Promise((resolve) => setImmediate(resolve))
+        inFlight -= 1
+        return placedAt(1_000n, [])(input)
+      }
+      const chains = [SPOKE, SPOKE + 1, SPOKE + 2].map((cid) => chainSweep(100_000n, read, sweeps, {}, cid))
+      await Promise.all(chains.map(({ d }) => d.gatewayManagerSweep(POOL)))
+      expect(most).to.be.at.most(8)
+      expect(most).to.be.greaterThan(chains.length)
+    })
+
+    it('refuses a chain whose RPC keeps rate-limiting while another chain still gets answers', async () => {
+      const sweeps = new GatewaySweeps()
+      let otherDone = false
+      const limited = chainSweep(
+        100_000n,
+        ({ fromBlock, toBlock = 0n }) => {
+          if (toBlock - fromBlock + 1n > 1_000n) throw new Error('block range too large')
+          if (fromBlock >= DEPLOYED + 1_000n)
+            throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+          return []
+        },
+        sweeps
+      )
+      const other = chainSweep(
+        DEPLOYED + 512n * 1_000n - 1n + 256n,
+        async (input) => {
+          await new Promise((resolve) => setTimeout(resolve, 2_000))
+          return placedAt(1_000n, [])(input)
+        },
+        sweeps,
+        {},
+        SPOKE + 1
+      )
+      let refusal: unknown
+      await withPacedTime(() =>
+        Promise.all([
+          limited.d.gatewayManagerSweep(POOL).catch((caught: unknown) => {
+            refusal = caught
+            expect(otherDone).to.equal(false)
+          }),
+          other.d.gatewayManagerSweep(POOL).then(() => {
+            otherDone = true
+          }),
+        ])
+      )
+      expect(String(refusal)).to.match(/3 times in a row \(Too Many Requests/)
+      expect(otherDone).to.equal(true)
+    })
+
+    it('grows the reads in flight back after a burst of rate limits, instead of reading one at a time from then on', async () => {
+      const cap = 1_000n
+      const read = placedAt(cap, [])
+      let inFlight = 0
+      let parallelReads = 0
+      let mostAfterBurst = 0
+      // 256,000 blocks halve to exactly the cap, so the cap is learnt on the first 1,000 blocks
+      const { d } = chainSweep(DEPLOYED + 256n * cap - 1n + 256n, async (input) => {
+        const inParallel = input.toBlock! - input.fromBlock + 1n <= cap && input.fromBlock >= DEPLOYED + cap
+        const seq = inParallel ? ++parallelReads : 0
+        inFlight += 1
+        try {
+          await new Promise((resolve) => setImmediate(resolve))
+          if (inParallel && seq <= 20)
+            throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+          if (seq > 200) mostAfterBurst = Math.max(mostAfterBurst, inFlight)
+          return read(input)
+        } finally {
+          inFlight -= 1
+        }
+      })
+      await withPacedTime(() => d.gatewayManagerSweep(POOL))
+      expect(mostAfterBurst).to.be.greaterThan(1)
+    })
+
+    it('stops the check with the RPC error when the rate limit does not end, rather than waiting on it', async () => {
+      const { d } = chainSweep(100_000n, ({ fromBlock, toBlock = 0n }) => {
+        if (toBlock - fromBlock + 1n > 1_000n) throw new Error('block range too large')
+        if (fromBlock >= DEPLOYED + 1_000n)
+          throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+        return []
+      })
+      await rejects(
+        withPacedTime(() => d.gatewayManagerSweep(POOL)),
+        /failed the v3.2 Gateway UpdateManager logs of blocks \d+ to \d+ 3 times in a row \(Too Many Requests/
+      )
+    })
+
+    it('waits out a rate limit while it learns the cap instead of stopping the check after the ordinary tries', async () => {
+      let limited = 0
+      const read = placedAt(1_000n, [{ block: 41n, log: gatewayLogs[0]! }])
+      const { d } = chainSweep(100_000n, (input) => {
+        if (limited < 4) {
+          limited += 1
+          throw Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+        }
+        return read(input)
+      })
+      expect((await withPacedTime(() => d.gatewayManagerSweep(POOL))).managers).to.deep.equal([indexedManager])
+      expect(limited).to.equal(4)
+    })
+
+    it('pauses again on the next sweep of the client after one ran out of pauses', async () => {
+      const sweeps = new GatewaySweeps()
+      const tooMany = () => Object.assign(new Error('Too Many Requests: rate limit exceeded'), { code: 429 })
+      const failing = chainSweep(
+        100_000n,
+        ({ fromBlock, toBlock = 0n }) => {
+          if (toBlock - fromBlock + 1n > 1_000n) throw new Error('block range too large')
+          if (fromBlock >= DEPLOYED + 1_000n) throw tooMany()
+          return []
+        },
+        sweeps
+      )
+      await rejects(
+        withPacedTime(() => failing.d.gatewayManagerSweep(POOL)),
+        /3 times in a row \(Too Many Requests/
+      )
+      // Every read answers 429 three times before it answers, so no read answers between the first pauses
+      const tries = new Map<bigint, number>()
+      const read = placedAt(1_000n, [{ block: 41n, log: gatewayLogs[0]! }])
+      const next = chainSweep(
+        30_000n,
+        (input) => {
+          if (input.toBlock! - input.fromBlock + 1n <= 1_000n) {
+            const tried = (tries.get(input.fromBlock) ?? 0) + 1
+            tries.set(input.fromBlock, tried)
+            if (tried <= 3) throw tooMany()
+          }
+          return read(input)
+        },
+        sweeps,
+        {},
+        SPOKE + 1
+      )
+      expect((await withPacedTime(() => next.d.gatewayManagerSweep(POOL))).managers).to.deep.equal([indexedManager])
+    })
+
+    it('leaves the RPC URL, and the key in it, out of the refusal the pre-check shows', async () => {
+      const { d } = chainSweep(100_000n, () => {
+        throw new Error('HTTP request failed. Status: 503 URL: https://pharos-mainnet.g.alchemy.com/v2/sEcReTkEy123')
+      })
+      const error = await withPacedTime(() => d.gatewayManagerSweep(POOL)).then(
+        () => undefined,
+        (caught: unknown) => caught as Error
+      )
+      expect(error?.message).to.match(/times in a row \(HTTP request failed\. Status: 503 URL: <rpc url>\)/)
+      expect(error?.message).not.to.include('sEcReTkEy123')
+    })
+
+    it('still stops the check when the RPC refuses a single block while the ranges are read in parallel', async () => {
+      const { d } = chainSweep(1_000_000n, ({ fromBlock, toBlock = 0n }) => {
+        if (toBlock - fromBlock + 1n > 10_000n) throw new Error('block range too large')
+        if (fromBlock <= 500_000n && toBlock >= 500_000n) throw new Error('query returned more than 10000 results')
+        return []
+      })
+      await rejects(d.gatewayManagerSweep(POOL), /refused the v3.2 Gateway UpdateManager logs of block 500000/)
+    })
+
+    it('sweeps from the start again when the saved sweep reached past the block this run reads at', async () => {
+      const sweeps = new GatewaySweeps()
+      sweeps.progress.set(`${SPOKE}:${v32.gateway.toLowerCase()}:${DEPLOYED}`, {
+        fromBlock: DEPLOYED,
+        readTo: 20_000n,
+        logs: [],
+      })
+      const { d, reader } = chainSweep(10_000n, () => [], sweeps)
+      await d.gatewayManagerSweep(POOL)
+      expect(reader.logsRequested[0]!.fromBlock).to.equal(DEPLOYED)
+    })
+
+    it('keeps a sweep per start block, so a reader starting earlier does not make the next default run read the history again', async () => {
+      const logs = placedAt(1_000_000n, [{ block: 41n, log: gatewayLogs[0]! }])
+      const first = chainSweep(10_000n, logs)
+      await first.d.gatewayManagerSweep(POOL)
+      const earlier = chainSweep(10_000n, logs, first.sweeps, { gatewayLogsFromBlock: DEPLOYED - 10n })
+      await earlier.d.gatewayManagerSweep(POOL)
+      expect(earlier.reader.logsRequested.some(({ fromBlock }) => fromBlock === DEPLOYED - 10n)).to.equal(true)
+      const again = chainSweep(20_000n, logs, first.sweeps)
+      expect((await again.d.gatewayManagerSweep(POOL)).managers).to.deep.equal([indexedManager])
+      expect(again.reader.logsRequested.every(({ fromBlock }) => fromBlock > 10_000n - 256n)).to.equal(true)
+    })
+
+    it('leaves the RPC URL out of a failed re-read of the swept names', async () => {
+      const { d, reader } = chainSweep(10_000n, placedAt(1_000_000n, [{ block: 41n, log: gatewayLogs[0]! }]))
+      reader.read = async () => {
+        throw new Error('HTTP request failed. URL: https://eth-mainnet.g.alchemy.com/v2/sEcReTkEy123')
+      }
+      const error = await d.gatewayManagerSweep(POOL).then(
+        () => undefined,
+        (caught: unknown) => caught as Error
+      )
+      expect(error?.message).to.include('URL: <rpc url>')
+      expect(error?.message).not.to.include('sEcReTkEy123')
+    })
+
+    it('leaves the RPC URL out of a failed Gateway code read too', async () => {
+      const { d, reader } = chainSweep(10_000n, () => [])
+      reader.hasCode = async () => {
+        throw new Error('HTTP request failed. URL: https://eth-mainnet.g.alchemy.com/v2/sEcReTkEy123')
+      }
+      const error = await d.gatewayManagerSweep(POOL).then(
+        () => undefined,
+        (caught: unknown) => caught as Error
+      )
+      expect(error?.message).to.include('URL: <rpc url>')
+      expect(error?.message).not.to.include('sEcReTkEy123')
     })
   })
 
