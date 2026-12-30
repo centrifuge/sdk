@@ -9,7 +9,8 @@ import {
 } from '@centrifuge/protocol'
 import { encodeAbiParameters, isAddressEqual, keccak256 } from 'viem'
 import type { HexString } from '../types/index.js'
-import type { CentrifugeId } from '../utils/types.js'
+import { ShareClassId, type CentrifugeId, type PoolId } from '../utils/types.js'
+import { heldByOtherPool, scIndex } from './MigrationPreCheck.js'
 import type { MigrationPlan, MigrationPlanEntry } from './MigrationPlan.js'
 import type { MigrationOperationName, MigrationStep, MigrationStepLanding, PoolMigration } from './PoolMigration.js'
 import {
@@ -22,17 +23,27 @@ import {
 } from './PoolMigration.js'
 
 /**
- * The live guards `SendStep` runs before it signs a plan entry, as rows an App renders: each names what it read,
- * where, and whether the entry can go now. A failing row refuses the signature before anything is simulated.
+ * The live guards `SendStep` runs before it signs a plan entry, and the v3.3 SpokeRegistry row, which it does not
+ * run, as rows an App renders: each names what it read, where, and whether the entry can go now. A failing row refuses the signature before anything is simulated.
  */
 
 export type GuardName =
-  'operator' | 'hubManager' | 'phases' | 'armedSpokes' | 'freeze' | 'abort' | 'lock' | 'owed' | 'manual' | 'previous'
+  | 'operator'
+  | 'hubManager'
+  | 'phases'
+  | 'armedSpokes'
+  | 'freeze'
+  | 'abort'
+  | 'lock'
+  | 'owed'
+  | 'manual'
+  | 'previous'
+  | 'registry'
 
 export type GuardRow = {
   guard: GuardName
   ok: boolean
-  /** A failing guard the pool moved past (the plan is stale) rather than one not reached yet (a wait). */
+  /** A failing guard only a new plan clears (the pool moved past it, or the plan names what the chain does not list). */
   stale: boolean
   centrifugeId: CentrifugeId
   source: 'chain' | 'record' | 'idx'
@@ -51,6 +62,18 @@ export type GuardSpokeSnapshot = {
   block: bigint
 }
 
+/** Who holds the pool's share tokens and live vaults on one spoke's v3.3 SpokeRegistry; `holder` is `null` when unread. */
+export type GuardRegistrySnapshot =
+  | { state: 'noRegistry' }
+  | { state: 'failed'; reason: string }
+  | {
+      state: 'read'
+      tokens: { scId: ShareClassId; token: HexString; holder: bigint | null }[]
+      vaults: { scId: ShareClassId; vault: HexString; holder: bigint | null }[]
+      /** Vaults and classes the plan names for the spoke that are not listed for the pool: their holder is unread. */
+      missing: { vaults: HexString[]; scIds: HexString[] }
+    }
+
 export type GuardSnapshot = {
   hubPhase: HubPhaseName
   hubLocked: boolean
@@ -65,6 +88,8 @@ export type GuardSnapshot = {
   rampIdsPending: Partial<Record<CentrifugeId, number>>
   /** Per spoke the entry concerns: a hub `StepRelayed` toward it the indexer has not written yet, as a reason, else absent. */
   unindexedRelays: Partial<Record<CentrifugeId, string>>
+  /** Of the spoke the entry concerns; `null` for an operation whose guard does not read it. */
+  registry: GuardRegistrySnapshot | null
 }
 
 export type GuardRowsOptions = {
@@ -96,6 +121,93 @@ const HUB_MANAGER_OPERATIONS: readonly MigrationOperationName[] = [
   'onboardHub',
 ]
 const WAITS_ON_ARMED: readonly MigrationOperationName[] = ['relayFreeze', 'onboardHub', 'activate']
+
+const REGISTRY_OPERATIONS: readonly MigrationOperationName[] = ['relayFreeze', 'relayOffboard', 'relayOnboardSpoke']
+
+/** @internal */
+export function readsRegistry(name: MigrationOperationName | undefined): boolean {
+  return name !== undefined && REGISTRY_OPERATIONS.includes(name)
+}
+
+/** The vaults and classes an entry's arguments name; a freeze names no vault. */
+function namedByEntry(entry: MigrationPlanEntry): { vaults: HexString[]; scIds: HexString[] } {
+  const operation = entry.operation
+  if (operation?.name === 'relayOffboard') {
+    const { vaults, scIds } = operation.args.input
+    return { vaults: vaults.map((seed) => seed.vault as HexString), scIds: scIds as HexString[] }
+  }
+  if (operation?.name === 'relayOnboardSpoke') {
+    const { registerVaults, configureVaults, scIds, seedQueueScIds } = operation.args.input
+    return {
+      vaults: [...registerVaults, ...configureVaults].map((seed) => seed.vault as HexString),
+      scIds: [...scIds, ...seedQueueScIds] as HexString[],
+    }
+  }
+  return { vaults: [], scIds: [] }
+}
+
+/**
+ * What all of a plan's entries for one spoke name. A slice naming no vault must not pass while another slice of the
+ * same offboard or onboard names a held one.
+ * @internal
+ */
+export function namedOnSpoke(plan: MigrationPlan, cid: CentrifugeId): ReturnType<typeof namedByEntry> {
+  const named = plan.entries.filter((entry) => entry.concerns === cid).map(namedByEntry)
+  return { vaults: named.flatMap((n) => n.vaults), scIds: named.flatMap((n) => n.scIds) }
+}
+
+function registryGuard(
+  registry: GuardRegistrySnapshot | null,
+  poolId: PoolId,
+  cid: CentrifugeId,
+  call: MigrationOperationName,
+  namesVaults: boolean
+): { ok: boolean; message: string; stale?: boolean } {
+  const hold = `send no ${call} for this spoke`
+  const fail = (message: string) => ({ ok: false, message })
+  if (!registry) return fail(`cid ${cid}'s v3.3 SpokeRegistry was not read: ${hold}`)
+  if (registry.state === 'noRegistry')
+    return fail(
+      `cid ${cid} has no v3.3 SpokeRegistry to read, so nothing was checked: ${hold} until the SDK resolves a v3.3 SpokeRegistry for the chain`
+    )
+  if (registry.state === 'failed')
+    return fail(`cid ${cid}'s v3.3 SpokeRegistry could not be checked (${registry.reason}): ${hold} until it reads`)
+
+  const tokens = registry.tokens.filter((t) => heldByOtherPool(t.holder, poolId))
+  const vaults = registry.vaults.filter((v) => heldByOtherPool(v.holder, poolId))
+  const held = [
+    ...tokens.map((t) => `sc${scIndex(t.scId)} token ${t.token} is registered to pool ${t.holder}`),
+    ...vaults.map((v) => `vault ${v.vault} (sc${scIndex(v.scId)}) is registered to pool ${v.holder}`),
+  ]
+  const unread = [...registry.tokens, ...registry.vaults].filter((entry) => entry.holder === null).length
+  const unreadText = `${unread} read(s) of cid ${cid}'s v3.3 SpokeRegistry failed`
+  const missing = [
+    ...registry.missing.vaults.map((vault) => `vault ${vault}`),
+    ...registry.missing.scIds.map((scId) => `class sc${scIndex(new ShareClassId(scId))}`),
+  ]
+  const missingText = `the plan names ${missing.join(', ')} for this spoke, not listed on cid ${cid} for the pool by its v3.2 stack, so who holds it on v3.3 was not read`
+  if (held.length > 0) {
+    const relink = tokens.length > 0 ? " until Root relinks that pool's class to another token" : ''
+    const drop = vaults.length > 0 ? '; the registry cannot drop a vault entry, so Protocol has to decide' : ''
+    const also = [unread > 0 ? `${unreadText} as well` : '', missing.length > 0 ? missingText : '']
+    return fail(
+      [`on cid ${cid}'s v3.3 SpokeRegistry, ${held.join(', ')}: ${hold}${relink}${drop}`, ...also]
+        .filter(Boolean)
+        .join('; ')
+    )
+  }
+  if (missing.length > 0) {
+    const also = unread > 0 ? `; ${unreadText} as well` : ''
+    // Only a new plan drops a name the chain does not list, so this alone is stale.
+    return { ...fail(`${missingText}: ${hold}; plan again${also}`), stale: unread === 0 }
+  }
+  if (unread > 0) return fail(`${unreadText}, so who holds those entries is unknown: ${hold} until they read`)
+  const rests = namesVaults ? '' : "; the vault list rests on the indexer's candidates and the v3.2 linked slots"
+  return {
+    ok: true,
+    message: `no other pool holds a share token or vault of the pool on cid ${cid}'s v3.3 SpokeRegistry (${registry.tokens.length} share token(s) and ${registry.vaults.length} vault(s) read)${rests}`,
+  }
+}
 
 const hubPhaseValue = (name: HubPhaseName) => HUB_PHASE[name]
 const spokePhaseValue = (name: SpokePhaseName) => SPOKE_PHASE[name]
@@ -229,8 +341,9 @@ type Landed = (index: number) => EntryLandingState
  * The guard rows of plan entry `index`: the operator and hub-manager requirements, the entry's recorded phases
  * against the chains now, every armed spoke's phase for the hub steps that wait on them, the hub's current freeze
  * of the spoke, no Abort relayed at that generation before an offboard, no lock on the chains the entry touches,
- * no earlier entry still to be signed on a chain it sends toward, and the entry before it landed (a manual one
- * delivered). Pure: every read comes in `snapshot`, every relay record in `migration`.
+ * no earlier entry still to be signed on a chain it sends toward, the entry before it landed (a manual one
+ * delivered), and for a freeze, offboard or spoke onboard who holds the pool's entries on that spoke's v3.3
+ * SpokeRegistry. Pure: every read comes in `snapshot`, every relay record in `migration`.
  * @internal
  */
 export function guardRows(
@@ -565,6 +678,13 @@ export function guardRows(
           ? `${at}: the migration contract on cid ${cid} is locked: nothing lands there until the lock admin releases it`
           : `${at}: the migration contract on cid ${cid} is not locked`
       )
+  }
+
+  // Another pool's entry on the v3.3 SpokeRegistry, which can be registered after the report was read
+  if (readsRegistry(name ?? undefined)) {
+    const namesVaults = namedOnSpoke(plan, entry.concerns).vaults.length > 0
+    const { ok, message, stale } = registryGuard(snapshot.registry, plan.poolId, entry.concerns, name!, namesVaults)
+    row('registry', ok, entry.concerns, 'chain', spokeOf(entry.concerns)?.block ?? null, `${at}: ${message}`, stale)
   }
 
   return rows

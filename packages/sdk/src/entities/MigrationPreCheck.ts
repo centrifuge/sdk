@@ -1,4 +1,4 @@
-import { getMessageId, HUB_PHASE, SPOKE_PHASE } from '@centrifuge/protocol'
+import { ABIS_V3_3, getMessageId, HUB_PHASE, SPOKE_PHASE } from '@centrifuge/protocol'
 import { isAddressEqual, parseAbi, zeroAddress, type Abi } from 'viem'
 import type { PoolMigrationRow } from '@centrifuge/queries/core'
 import type { HexString } from '../types/index.js'
@@ -175,6 +175,7 @@ export const PRECHECK_CODES = [
   'spoke.managers.balanceSheetGap',
   'spoke.managers.gatewaySweep',
   'spoke.managers.gatewaySweepFailed',
+  'spoke.managers.gatewaySweepSkipped',
   'spoke.managers.liveGatewayManager',
   'spoke.managers.summary',
   'spoke.pointer.arm',
@@ -202,6 +203,11 @@ export const PRECHECK_CODES = [
   'spoke.report.stopped',
   'spoke.syncReserves.maxReserve',
   'spoke.syncReserves.summary',
+  'spoke.v33Registry.foreignToken',
+  'spoke.v33Registry.foreignVault',
+  'spoke.v33Registry.noRegistry',
+  'spoke.v33Registry.summary',
+  'spoke.v33Registry.unread',
   'spoke.valuations.answers',
   'spoke.valuations.noCode',
   'spoke.valuations.notCarried',
@@ -410,6 +416,10 @@ export type PreCheckOptions = {
   bridgeCircuitBreaker?: boolean
 }
 
+/** @internal */
+export type V33Registrations = { tokens: Result[]; vaults: Result[] }
+type V33VaultDetails = { poolId: bigint; isLinked: boolean }
+
 export const PRECHECK_ABI = parseAbi([
   'function checkERC20Transfer(address from, address to, uint256 value, (bytes16 from, bytes16 to) hookData) view returns (bool)',
   'function hook() view returns (address)',
@@ -431,7 +441,6 @@ export const PRECHECK_ABI = parseAbi([
   'function assetToId(address asset, uint256 tokenId) view returns (uint128)',
   'function markersPricePoolPerAsset(uint64 poolId, bytes16 scId, uint128 assetId) view returns (uint64 computedAt, uint64 maxAge, uint64 validUntil)',
   'function pricePoolPerAsset(uint64 poolId, bytes16 scId, uint128 assetId, bool checkValidity) view returns (uint128)',
-  'function isLinked(address vault) view returns (bool)',
   'function exists(uint64 poolId) view returns (bool)',
   'function manager(uint64 poolId, address who) view returns (bool)',
   'function currency(uint64 poolId) view returns (uint128)',
@@ -762,6 +771,68 @@ const CLAIMABLE_CODES = {
 
 const cidList = (cids: readonly CentrifugeId[]) => cids.join(', ')
 const same = (a: HexString, b: HexString) => isAddressEqual(a, b)
+
+/** `tokenDetails` per share token and `vaultDetails` per vault on a v3.3 SpokeRegistry, in one batch. @internal */
+export async function readV33Registrations(
+  read: (calls: readonly Call[]) => Promise<Result[]>,
+  registry: HexString,
+  tokens: readonly HexString[],
+  vaults: readonly HexString[]
+): Promise<V33Registrations> {
+  const call = (functionName: string, address: HexString): Call => ({
+    address: registry,
+    abi: ABIS_V3_3.SpokeRegistry as Abi,
+    functionName,
+    args: [address],
+  })
+  const results = await read([
+    ...tokens.map((token) => call('tokenDetails', token)),
+    ...vaults.map((vault) => call('vaultDetails', vault)),
+  ])
+  return { tokens: results.slice(0, tokens.length), vaults: results.slice(tokens.length) }
+}
+
+/** The pool a `tokenDetails` answer names, 0 for none; `null` when the read failed. @internal */
+export function v33TokenHolder(result: Result): bigint | null {
+  return result.status === 'success' ? (result.result as readonly [bigint, HexString])[0] : null
+}
+
+/** The pool a `vaultDetails` answer names, 0 for none; `null` when the read failed. @internal */
+export function v33VaultHolder(result: Result): bigint | null {
+  return result.status === 'success' ? (result.result as V33VaultDetails).poolId : null
+}
+
+/** @internal */
+export function heldByOtherPool(holder: bigint | null, poolId: PoolId): boolean {
+  return holder !== null && holder !== 0n && holder !== poolId.raw
+}
+
+type V33Step = 'freeze' | 'offboard' | 'onboardSpokes' | 'activate'
+
+const V33_STEP_CALL = {
+  freeze: 'relayFreeze',
+  offboard: 'relayOffboard',
+  onboardSpokes: 'relayOnboardSpoke',
+  activate: 'activate',
+} as const
+
+function v33HeldMessage(kind: 'token' | 'vault', holder: bigint | null, step: V33Step): string {
+  const registered = `registered on v3.3 to pool ${holder}`
+  if (step === 'activate')
+    return `${registered} although this spoke reads Onboarded: send no activate; this row stays while another pool holds the entry`
+  const hold = `send no ${V33_STEP_CALL[step]} for this spoke until`
+  if (kind === 'token')
+    return `${registered}: LinkTokens reverts (TokenAlreadyRegistered) until Root relinks that pool's class to another token; ${hold} then`
+  return `${registered}: RegisterVaults reverts (AlreadyRegisteredVault) and the registry cannot drop a vault entry, so this spoke cannot be onboarded as it stands; ${hold} Protocol has decided how to handle the vault`
+}
+
+/** The step a registry row blocks, by spoke phase; the named step need not itself revert. */
+function v33RegistryStep(phase: number | null): V33Step {
+  if (phase === null || phase < SPOKE_PHASE_FROZEN) return 'freeze'
+  if (phase < SPOKE_PHASE_OFFBOARDED) return 'offboard'
+  if (phase < SPOKE_PHASE_ONBOARDED) return 'onboardSpokes'
+  return 'activate'
+}
 
 /**
  * The off-chain half of the v3.3 migration's validation, as `PreCheck.s.sol` reports it: everything the
@@ -2240,7 +2311,8 @@ export class MigrationPreCheck {
     const { scIds, tokens } = await this.spokeClasses(site, hubCount)
     await this.spokeHooks(site, scIds, tokens)
     const candidates = await this.candidates.spoke(cid, scIds)
-    const vaults = await this.spokeVaults(site, scIds, candidates)
+    const { vaults, registrations } = await this.spokeVaults(site, scIds, tokens, candidates)
+    await this.spokeV33Registry(site, scIds, tokens, vaults, registrations)
     await this.spokeClaimables(site, scIds, vaults)
     const { assetIds, assets } = await this.spokeEscrow(site, scIds)
     await this.spokeForeignShareTokens(site, scIds, tokens, assets)
@@ -2398,25 +2470,24 @@ export class MigrationPreCheck {
   private async spokeVaults(
     site: PreCheckSite,
     scIds: readonly ShareClassId[],
+    tokens: readonly HexString[],
     candidates: MigrationSpokeCandidates
-  ): Promise<MigrationLiveVault[]> {
+  ): Promise<{ vaults: MigrationLiveVault[]; registrations: V33Registrations | null }> {
     const section = 'spoke.vaults'
     const cid = site.centrifugeId
     const linked = await site.inputs.linkedVaultsOnChain(this.poolId, scIds)
     const { vaults, unknown } = await site.inputs.liveVaults(this.poolId, unique([...candidates.vaults, ...linked]))
     const registry = site.v33?.spokeRegistry ?? null
-    const links = registry
-      ? await this.read(
-          site,
-          vaults.map((vault) => this.call(registry, 'isLinked', [vault.vault]))
+    const registrations = registry
+      ? await readV33Registrations(
+          (calls) => this.read(site, calls),
+          registry,
+          tokens,
+          vaults.map((vault) => vault.vault)
         )
-      : []
+      : null
     vaults.forEach((vault, i) => {
-      let link: string
-      if (vault.isLinked) link = 'linked: unlinked at M3, registered and linked at M14'
-      else if (links[i]?.status === 'success' && links[i]!.result === true)
-        link = 'linked on v3.3 (unlinked on v3.2 at M3, linked at M14)'
-      else link = 'UNLINKED: registered at M14 without a link, re-pointed at M15; the manager re-links it on v3.3'
+      const link = this.vaultLink(vault, registrations?.vaults[i])
       this.note(
         'spoke.vaults.vault',
         section,
@@ -2453,7 +2524,106 @@ export class MigrationPreCheck {
       'vault set',
       'indexer vaults candidates re-read on-chain; v3.2 keeps vaults in a mapping and cannot list them'
     )
-    return vaults
+    return { vaults, registrations }
+  }
+
+  /** The offboard unlinks every vault on v3.2, and a v3.3 link counts only under this pool. */
+  private vaultLink(vault: MigrationLiveVault, result: Result | undefined): string {
+    const v33 = result?.status === 'success' ? (result.result as V33VaultDetails) : null
+    if (v33 && heldByOtherPool(v33.poolId, this.poolId)) return `held on v3.3 by pool ${v33.poolId}`
+    if (vault.isLinked) return 'linked: unlinked at M3, registered and linked at M14'
+    if (!v33) return 'unlinked on v3.2, link state unread on v3.3'
+    if (v33.isLinked && v33.poolId === this.poolId.raw) return 'linked on v3.3 (unlinked on v3.2 at M3, linked at M14)'
+    return 'UNLINKED: registered at M14 without a link, re-pointed at M15; the manager re-links it on v3.3'
+  }
+
+  /**
+   * v3.3 holds one entry per share token and per vault, under a single pool. An entry can be registered in any later
+   * block, so a clear answer holds only at the block it was read.
+   */
+  private async spokeV33Registry(
+    site: PreCheckSite,
+    scIds: readonly ShareClassId[],
+    tokens: readonly HexString[],
+    vaults: readonly MigrationLiveVault[],
+    registrations: V33Registrations | null
+  ) {
+    const section = 'spoke.v33Registry'
+    const cid = site.centrifugeId
+    const step = v33RegistryStep(await this.spokePhase(site))
+    const hold = `send no ${V33_STEP_CALL[step]} for this spoke until`
+    if (!registrations) {
+      this.row(
+        'spoke.v33Registry.noRegistry',
+        'gap',
+        section,
+        step,
+        cid,
+        'chain',
+        'v3.3 SpokeRegistry',
+        `no v3.3 SpokeRegistry on this chain: whether another pool holds this pool's share tokens or vaults on v3.3 is unread; ${hold} the SDK resolves a v3.3 SpokeRegistry for the chain`
+      )
+      return
+    }
+    const tokenHolders = registrations.tokens.map(v33TokenHolder)
+    const vaultHolders = registrations.vaults.map(v33VaultHolder)
+    tokenHolders.forEach((holder, i) => {
+      if (!heldByOtherPool(holder, this.poolId)) return
+      this.row(
+        'spoke.v33Registry.foreignToken',
+        'stop',
+        section,
+        step,
+        cid,
+        'chain',
+        `sc${scIndex(scIds[i]!)} token ${tokens[i]}`,
+        v33HeldMessage('token', holder, step),
+        { refs: { address: tokens[i]! } }
+      )
+    })
+    vaultHolders.forEach((holder, i) => {
+      if (!heldByOtherPool(holder, this.poolId)) return
+      const { vault, scId } = vaults[i]!
+      this.row(
+        'spoke.v33Registry.foreignVault',
+        'stop',
+        section,
+        step,
+        cid,
+        'chain',
+        `vault ${vault} sc${scIndex(scId)}`,
+        v33HeldMessage('vault', holder, step),
+        { refs: { vault } }
+      )
+    })
+    this.v33Unread(cid, 'share tokens', step, tokenHolders)
+    this.v33Unread(cid, 'vaults', step, vaultHolders)
+
+    const read = (holders: readonly (bigint | null)[]) => holders.filter((holder) => holder !== null)
+    const answeredHolders = [...read(tokenHolders), ...read(vaultHolders)]
+    const other = answeredHolders.filter((holder) => heldByOtherPool(holder, this.poolId)).length
+    const own = answeredHolders.filter((holder) => holder === this.poolId.raw).length
+    this.note(
+      'spoke.v33Registry.summary',
+      section,
+      cid,
+      `${read(tokenHolders).length} of ${tokens.length} share tokens and ${read(vaultHolders).length} of ${vaults.length} vaults read on the v3.3 SpokeRegistry ${site.v33!.spokeRegistry}: ${other} held by another pool, ${own} by this pool, ${answeredHolders.length - other - own} by none`
+    )
+  }
+
+  private v33Unread(cid: CentrifugeId, what: string, step: V33Step, holders: readonly (bigint | null)[]) {
+    const unread = holders.filter((holder) => holder === null).length
+    if (unread === 0) return
+    this.row(
+      'spoke.v33Registry.unread',
+      'gap',
+      'spoke.v33Registry',
+      step,
+      cid,
+      'chain',
+      `${what} unread = ${unread}`,
+      `v3.3 SpokeRegistry reads failed: whether another pool holds these ${what} on v3.3 is not checked; send no ${V33_STEP_CALL[step]} for this spoke until a run of the pre-check reads them`
+    )
   }
 
   /** v3.2 registers any contract a pool manager names; only a genuine v3.2 factory relies it on the managers. */
@@ -3034,7 +3204,7 @@ export class MigrationPreCheck {
         cid,
         'chain',
         `${label}, hook ${hook}`,
-        "its checkERC20Transfer did not answer (it reverted or could not be read), so the probe says nothing about whether the hook admits the move: whether RotateAssets moves it is measured by walking the rotation on a fork"
+        'its checkERC20Transfer did not answer (it reverted or could not be read), so the probe says nothing about whether the hook admits the move: whether RotateAssets moves it is measured by walking the rotation on a fork'
       )
       return
     }
@@ -3578,17 +3748,21 @@ export class MigrationPreCheck {
   private async spokeManagers(site: PreCheckSite, candidates: MigrationSpokeCandidates): Promise<HexString[]> {
     const section = 'spoke.managers'
     const cid = site.centrifugeId
+    const pastOffboard = await this.localPastOffboard(site)
     const [bs, indexed, sweep] = await Promise.all([
       site.inputs.liveManagers(this.poolId, site.v32.balanceSheet, [
         ...candidates.managers,
         ...candidates.rampInstances,
       ]),
       site.inputs.liveManagers(this.poolId, site.v32.gateway, candidates.managers),
-      site.inputs
-        .gatewayManagerSweep(this.poolId)
-        .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error)))),
+      pastOffboard
+        ? null
+        : site.inputs
+            .gatewayManagerSweep(this.poolId)
+            .catch((error: unknown) => (error instanceof Error ? error : new Error(String(error)))),
     ])
-    const swept = sweep instanceof Error ? [] : sweep.managers.filter((who) => !includes(indexed, who))
+    const swept =
+      sweep === null || sweep instanceof Error ? [] : sweep.managers.filter((who) => !includes(indexed, who))
     for (const who of bs) this.note('spoke.managers.balanceSheet', section, cid, `balance-sheet manager ${who}`)
     for (const [who, source] of [
       ...indexed.map((who) => [who, 'idxchain'] as const),
@@ -3620,7 +3794,14 @@ export class MigrationPreCheck {
       'balance-sheet managers',
       'indexer poolManagers candidates re-read on-chain; completeness not provable on-chain'
     )
-    if (sweep instanceof Error) {
+    if (sweep === null) {
+      this.note(
+        'spoke.managers.gatewaySweepSkipped',
+        section,
+        cid,
+        'the offboard landed, so the Gateway managers it removed are the migration record and the v3.2 Gateway UpdateManager sweep is not read'
+      )
+    } else if (sweep instanceof Error) {
       this.row(
         'spoke.managers.gatewaySweepFailed',
         'stop',

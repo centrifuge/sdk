@@ -44,6 +44,81 @@ export interface PoolRow {
   migrationStatus: PoolMigrationStatus | null;
 }
 
+/**
+ * One pool with its share classes, as `poolSummaries` reads every pool at
+ * once. Amounts are raw integer strings, as the indexer stores them.
+ */
+export interface PoolSummaryRow {
+  id: string;
+  /** The hub chain. */
+  centrifugeId: string;
+  /** The precision of the pool's share tokens and pool-denominated amounts. */
+  decimals: number | null;
+  /** The currency's asset id; a national currency is its ISO 4217 number. */
+  currency: string | null;
+  currencyAsset: {
+    name: string | null;
+    symbol: string | null;
+    decimals: number | null;
+  } | null;
+  tokens: PoolSummaryTokenRow[];
+}
+
+/** One share class of a {@link PoolSummaryRow}. */
+export interface PoolSummaryTokenRow {
+  id: string;
+  name: string | null;
+  symbol: string | null;
+  decimals: number | null;
+  tokenPrice: string | null;
+  tokenPriceComputedAt: string | null;
+  /** One per network the share token is deployed on. */
+  instances: { centrifugeId: string; totalIssuance: string | null }[];
+  /** The share class's outstanding orders; null unless `orderTotals` was asked. */
+  orders: PoolSummaryOrders | null;
+}
+
+/** The rows `ShareClass.pendingAmounts()` reads, for one share class. */
+export interface PoolSummaryOrders {
+  vaults: { assetId: string; centrifugeId: string; status: string | null }[];
+  epochOutstandingInvests: {
+    assetId: string;
+    pendingAssetsAmount: string | null;
+    assetDecimals: number | null;
+  }[];
+  epochOutstandingRedeems: {
+    assetId: string;
+    pendingSharesAmount: string | null;
+  }[];
+  epochInvestOrders: {
+    assetId: string;
+    approvedAt: string | null;
+    issuedAt: string | null;
+    approvedAssetsAmount: string | null;
+    assetDecimals: number | null;
+  }[];
+  epochRedeemOrders: {
+    assetId: string;
+    approvedAt: string | null;
+    revokedAt: string | null;
+    approvedSharesAmount: string | null;
+  }[];
+  pendingInvestOrders: { assetId: string; queuedAssetsAmount: string | null }[];
+  pendingRedeemOrders: { assetId: string; queuedSharesAmount: string | null }[];
+  /**
+   * One per escrow holding an asset; a pool migrated to v3.3 can have a legacy
+   * and a current escrow for one asset. `hasHolding` says whether the hub
+   * holds a holding for the asset.
+   */
+  holdingEscrows: {
+    assetId: string;
+    assetPrice: string | null;
+    escrowProtocolVersion: string | null;
+    hasHolding: boolean;
+    assetDecimals: number | null;
+  }[];
+}
+
 /** One deployed address set, keyed by chain and protocol version. */
 export interface DeploymentRow {
   centrifugeId: string;
@@ -387,10 +462,15 @@ export interface TokenInstancePositionRow {
   updatedAt: string;
 }
 
-/** An off-ramp receiver address with its (joined) asset id. */
+/**
+ * An off-ramp receiver address with its (joined) asset id. `isEnabled` is the
+ * receiver's state on the spoke: `false` once a disable lands there, and also
+ * while an enabling sent from the hub has not landed yet.
+ */
 export interface OffRampAddressRow {
   assetAddress: Hex;
   receiverAddress: Hex;
+  isEnabled: boolean;
   asset: { id: string } | null;
 }
 
@@ -435,6 +515,67 @@ export interface InvestorTransactionRow {
 /** A page of investor transactions. */
 export interface InvestorTransactionsPage {
   items: InvestorTransactionRow[];
+  totalCount: number;
+}
+
+/** The labels of `chain_v1.investor_transaction_type`. */
+export type InvestorTransactionType =
+  | "DEPOSIT_REQUEST_UPDATED"
+  | "REDEEM_REQUEST_UPDATED"
+  | "DEPOSIT_REQUEST_CANCELLED"
+  | "REDEEM_REQUEST_CANCELLED"
+  | "DEPOSIT_REQUEST_EXECUTED"
+  | "REDEEM_REQUEST_EXECUTED"
+  | "DEPOSIT_CLAIMABLE"
+  | "REDEEM_CLAIMABLE"
+  | "DEPOSIT_CLAIMED"
+  | "REDEEM_CLAIMED"
+  | "SYNC_DEPOSIT"
+  | "SYNC_REDEEM"
+  | "TRANSFER_IN"
+  | "TRANSFER_OUT"
+  | "TRANSFER_MINT"
+  | "TRANSFER_BURN";
+
+/**
+ * One row of a share class's token transactions, across every holder.
+ *
+ * A transfer between two investors is two rows, `TRANSFER_OUT` on the sender
+ * and `TRANSFER_IN` on the receiver, with the same `txHash` and `logIndex`. On
+ * a same-chain transfer each row names only its own holder (`fromAccount` on
+ * the first, `toAccount` on the second); a cross-chain transfer sets both on
+ * both rows. Only investor legs are written: a mint or a burn is one row whose
+ * `holderKind` says whether the holder is an investor or a protocol contract
+ * (an escrow), and a claim from the escrow has no escrow row.
+ */
+export interface TokenTransactionRow {
+  type: InvestorTransactionType;
+  account: Hex;
+  fromAccount: Hex | null;
+  toAccount: Hex | null;
+  fromCentrifugeId: string | null;
+  toCentrifugeId: string | null;
+  holderKind: "INVESTOR" | "PROTOCOL";
+  centrifugeId: string;
+  epochIndex: number | null;
+  tokenAmount: string | null;
+  tokenPrice: string | null;
+  currencyAmount: string | null;
+  currencyAsset: {
+    decimals: number;
+    symbol: string;
+    id: string;
+    address: string;
+  } | null;
+  token: { name: string; symbol: string; decimals: string } | null;
+  txHash: Hex;
+  logIndex: number;
+  createdAt: string;
+}
+
+/** A page of a share class's token transactions. */
+export interface TokenTransactionsPage {
+  items: TokenTransactionRow[];
   totalCount: number;
 }
 
@@ -699,6 +840,69 @@ export interface PoolAuthorizationEventRow {
 }
 
 /**
+ * Who sent the transaction of one `chain_v1.pool_authorization_event` row, by
+ * its primary key: the lower-case `from` (through a Safe, the owner who
+ * executed it) and `to` (the Safe, for a call a Safe executed). Null when the
+ * indexer projected the row before it stored them, which is unknown. A
+ * sentinel vetoes through its Supervisor, which the log names as `caller`, so
+ * these name the sentinel.
+ */
+export interface PoolAuthorizationSenderRow {
+  centrifugeId: string;
+  eventKind: string;
+  caller: Hex | null;
+  authId: Hex | null;
+  txSender: Hex | null;
+  txTo: Hex | null;
+  createdAt: string;
+  createdAtTxHash: Hex;
+  createdAtLogIndex: number;
+}
+
+/** The labels of `chain_v1.pool_role_kind`, as public-api spells them. */
+export type PoolRoleKind =
+  | "BRIDGER"
+  | "GATEWAY_MANAGER"
+  | "ADAPTER_MANAGER"
+  | "ACCOUNTING_TOKEN_MINTER"
+  | "NAV_MANAGER"
+  | "FEEDER"
+  | "ADAPTER_FAILOVER_STEWARD"
+  | "HOOK_MANAGER"
+  | "SHARE_TOKEN_WARD"
+  | "HUB_REQUEST_MANAGER"
+  | "REQUEST_MANAGER"
+  | "SENTINEL";
+
+/**
+ * The latest state of one pool role on the contract that grants it. `tokenId`
+ * is the share class of a hook manager or share token ward, null for a role
+ * over the whole pool. `holder` is an address, or the 32 bytes a v3.3 NAV
+ * manager, feeder or hub-sent request manager names. `holderCentrifugeId` is
+ * the other chain the role concerns, when the grant names one: where a NAV
+ * manager or feeder sends from, the spoke a hub-sent request manager sits on,
+ * or the chain whose requests a hub request manager handles. A request manager
+ * is one holder per slot: a new one disables the previous holder's row.
+ * `currentHook` is the hook the share token of `tokenId` points at on
+ * `centrifugeId` now, null when the row has no token or the indexer holds no
+ * hook for it. `sourceIsHubManager`, on a sentinel row only, says whether its
+ * Supervisor (`sourceAddress`) is a hub manager of the pool now: anyone can
+ * deploy a Supervisor for a pool, so a sentinel counts only while it is.
+ */
+export interface PoolRoleRow {
+  centrifugeId: string;
+  role: PoolRoleKind;
+  sourceAddress: Hex;
+  tokenId: string | null;
+  holder: string;
+  holderCentrifugeId: string | null;
+  isEnabled: boolean;
+  currentHook: Hex | null;
+  sourceIsHubManager: boolean | null;
+  updatedAt: string;
+}
+
+/**
  * One `chain_v1.hub_policy` row: the policy a HubRegistry `SetPolicy` installed
  * and the parameters the indexer read from the policy contract. It has the
  * same primary key `(centrifugeId, createdAtTxHash, createdAtLogIndex)` as the
@@ -724,6 +928,23 @@ export interface HubPolicyRow {
   createdAtBlock: number;
   createdAtTxHash: Hex;
   createdAtLogIndex: number;
+}
+
+/**
+ * One `chain_v1.onchain_pm_execution` row of kind `Script`: a strategist's
+ * script run on a pool's OnchainPM, keyed
+ * `(centrifugeId, createdAtTxHash, logIndex)`. A `Callback` row is a run inside
+ * the script of the same transaction and is never one of these.
+ */
+export interface OnchainPmExecutionRow {
+  centrifugeId: string;
+  strategistAddress: Hex;
+  /** The hash of the script the OnchainPM committed to; its commands are calldata and not indexed. */
+  scriptHash: Hex;
+  /** The block time, ISO-8601 with a UTC offset. */
+  createdAt: string;
+  createdAtTxHash: Hex;
+  logIndex: number;
 }
 
 /** One `crosschain_message` row by message id, the inner message of a payload. */
@@ -779,4 +1000,28 @@ export interface HubTokenSnapshotPriceRow {
   tokenPrice: string | null;
   /** When the price was computed, ISO-8601 with a UTC offset. */
   tokenPriceComputedAt: string | null;
+}
+
+/**
+ * One daily `holding_escrow_snapshot` row of a holding escrow: the escrow's
+ * asset amount at a UTC day boundary. The indexer writes one for each escrow
+ * whose amount is not zero at that boundary, so a day the escrow was empty
+ * has no row.
+ */
+export interface HoldingEscrowDailySnapshotRow {
+  /** The day boundary, ISO-8601 with a UTC offset. */
+  timestamp: string;
+  /** The asset amount in the asset's own decimals, as a decimal string. */
+  assetAmount: string | null;
+}
+
+/**
+ * The daily snapshots of one holding escrow, with the decimals of its asset
+ * from the escrow's `asset` row, the row `holdingEscrows` takes them from.
+ */
+export interface HoldingEscrowDailySnapshots {
+  /** The asset's decimals; null when the indexer has no row for the asset. */
+  assetDecimals: number | null;
+  /** The newest snapshots, newest first. */
+  snapshots: HoldingEscrowDailySnapshotRow[];
 }

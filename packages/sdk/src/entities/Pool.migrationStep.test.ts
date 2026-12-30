@@ -19,6 +19,7 @@ import {
   migrationOperationChain,
   migrationOperationMessages,
   migrationRecordName,
+  onboardPricedScIds,
   migrationRelayTargets,
   MigrationSimulationError,
   worklistSnapshot,
@@ -95,6 +96,86 @@ describe('Pool.migrationStep', () => {
     expect(
       migrationOperationMessages(poolId, { name: 'lock', args: { centrifugeId: 2, allSpokesQuiescent: false } })
     ).to.deep.equal({})
+  })
+
+  it('prices an onboard slice as the batch the facade sends, with each budget, so a ramp slice does not revert NotEnoughGas', () => {
+    const ramp = { scId: SC_ID, instance: USDC, v32Instance: USDC, extraGasLimit: '1470000', rampAssets: [] }
+    const operation: MigrationOperation = {
+      name: 'relayOnboardSpoke',
+      args: {
+        centrifugeId: SPOKE,
+        input: {
+          scIds: [SC_ID],
+          seedQueueScIds: [],
+          registerVaults: [],
+          configureVaults: [],
+          assetPrices: [],
+          ramps: [ramp],
+          rampConfigs: [],
+          hookManagers: [],
+          linkGas: '1415000',
+          registerGas: '0',
+          configureGas: '0',
+          hookManagersGas: '0',
+          assetPriceGas: '0',
+          spokeManagersGas: '0',
+          seedGas: '640000',
+          seedQueueGas: '0',
+          finalizeGas: '0',
+          seedEscrow: true,
+          finalize: false,
+          totalTokens: '1',
+          totalRegistered: '0',
+          totalConfigured: '0',
+          totalRamps: '1',
+          totalHookGrants: '0',
+          totalShareQueues: '0',
+          totalAssetPrices: '0',
+          totalRampConfigs: '0',
+        },
+      },
+    }
+    const relay = (extraGasLimit: bigint) => ({
+      protocolVersion: '3.3',
+      type: MessageTypeV3_3.ManagerCallFromHub,
+      poolId,
+      extraGasLimit,
+    })
+    expect(migrationOperationMessages(poolId, operation)).to.deep.equal({
+      2: [
+        relay(1_415_000n),
+        { protocolVersion: '3.3', type: MessageTypeV3_3.NotifyPricePoolPerShare, poolId },
+        relay(1_470_000n),
+        { protocolVersion: '3.3', type: MessageTypeV3_3.UpdateManager, poolId },
+        relay(200_000n),
+        relay(640_000n),
+      ],
+    })
+    expect(migrationOperationMessages(poolId, operation, [], [])[2]).to.not.deep.include({
+      protocolVersion: '3.3',
+      type: MessageTypeV3_3.NotifyPricePoolPerShare,
+      poolId,
+    })
+    expect(migrationOperationMessages(poolId, { ...operation, args: { ...operation.args, centrifugeId: 1 } })).to.deep.equal(
+      {}
+    )
+  })
+
+  it('reads which classes the onboard relay notifies from the v3.3 hub price, skipping a class never computed', async () => {
+    const SC_ID_2 = '0x00010000000000010009000000000002'
+    const scm = '0x0000000000000000000000000000000000000abc' as HexString
+    const reads: unknown[][] = []
+    const client = {
+      readContract: async (call: any) => {
+        reads.push([call.address, call.functionName, ...call.args])
+        return call.args[1] === SC_ID ? [10n ** 18n, 1_700_000_000n] : [0n, 0n]
+      },
+    }
+    expect(await onboardPricedScIds(client, scm, poolId, [SC_ID, SC_ID_2])).to.deep.equal([SC_ID])
+    expect(reads).to.deep.equal([
+      [scm, 'pricePoolPerShare', poolId.raw, SC_ID],
+      [scm, 'pricePoolPerShare', poolId.raw, SC_ID_2],
+    ])
   })
 
   it('prices the hub onboard a relay toward each remote armed spoke, read off the hub facade', async () => {

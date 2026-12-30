@@ -16,3 +16,12 @@ export {
   operationByPoolAction,
 } from "./lookups";
 export type { OperationCall, OperationEntry } from "./types";
+export {
+  OPERATION_ARGUMENTS,
+  hasOperationArguments,
+  operationArgumentsError,
+  type OperationArgument,
+  type OperationArgumentKind,
+  type OperationWithArguments,
+  unknownArgumentError,
+} from "./arguments";

@@ -393,24 +393,32 @@ describe("query catalogue (core)", () => {
     expect(catalogue.pools.params.parse({}).limit).toBe(100);
     expect(catalogue.pools.params.parse({}).offset).toBe(0);
     expect(() =>
-      catalogue.investorTransactions.params.parse({ limit: 100000 }),
+      catalogue.investorTransactions.params.parse({
+        centrifugeId: "1",
+        limit: 100000,
+      }),
     ).toThrow();
   });
 
   it("validates the block watermark tuple", () => {
     const good = catalogue.investorTransactions.params.parse({
-      after: { blockNumber: 10, txHash: `0x${"ab".repeat(32)}`, logIndex: 0 },
+      centrifugeId: "1",
+      after: { blockNumber: 10, logIndex: 0, rowKey: "TRANSFER_IN:0xa" },
     });
     expect(good.after?.blockNumber).toBe(10);
 
     expect(() =>
       catalogue.investorTransactions.params.parse({
-        after: { blockNumber: -1, txHash: `0x${"ab".repeat(32)}`, logIndex: 0 },
+        centrifugeId: "1",
+        after: { blockNumber: -1, logIndex: 0, rowKey: "TRANSFER_IN:0xa" },
       }),
     ).toThrow();
+  });
+
+  it("refuses a ledger read that names no network, since heights of two networks have no order", () => {
     expect(() =>
       catalogue.investorTransactions.params.parse({
-        after: { blockNumber: 1, txHash: "0x123", logIndex: 0 },
+        after: { blockNumber: 10, logIndex: 0, rowKey: "TRANSFER_IN:0xa" },
       }),
     ).toThrow();
   });
@@ -464,10 +472,11 @@ describe("query catalogue (core)", () => {
     expect(() => catalogue.deployments.params.parse({ chainId: 1 })).toThrow();
     expect(() =>
       catalogue.investorTransactions.params.parse({
+        centrifugeId: "1",
         after: {
           blockNumber: 1,
-          txHash: `0x${"ab".repeat(32)}`,
           logIndex: 0,
+          rowKey: "TRANSFER_IN:0xa",
           extra: true,
         },
       }),
@@ -485,9 +494,11 @@ describe("query catalogue (core)", () => {
       "poolManagers",
       "whitelistedInvestors",
       "investorTransactions",
+      "unclaimedDeposits",
       "tokenSnapshots",
       "holdingEscrowSnapshots",
       "tokensById",
+      "poolTokens",
       // Tokenizations: the two entries with their own REST routes.
       "blockchains",
       "tokenInstances",
@@ -515,6 +526,8 @@ describe("query catalogue (core)", () => {
       "investorTokens",
       "investorAmounts",
       "investorOrderHistory",
+      "investorMembershipChanges",
+      "membershipChangesSince",
       "poolActivity",
       "poolInvestorTransactions",
       // Orders (redeem reads): the two aggregate entries that serve, and the
@@ -559,9 +572,14 @@ describe("query catalogue (core)", () => {
       "basinRedeemRequests",
       "basinRedeemOrder",
       // Table heads, for projection-rebuild detection.
-      "investorTransactionsHead",
+      "investorTransactionsHeads",
       "tokenSnapshotsHead",
       "holdingEscrowSnapshotsHead",
+      // Current state the backend turns into alerts by comparing polls, and the
+      // Basin rows it reads in time order.
+      "tokenInstancePrices",
+      "underpaidRequests",
+      "basinActivity",
     ];
     expect(Object.keys(catalogue).sort()).toEqual([...names].sort());
   });
@@ -1336,9 +1354,9 @@ describe("query catalogue (core)", () => {
       // merged list would mix two spokes' receivers into one set.
       expect(() => entry.params.parse({ tokenId })).toThrow();
       expect(() => entry.params.parse({ centrifugeId: "11" })).toThrow();
-      // `is_enabled` is a column, not a parameter — the frozen shapes do not
-      // declare it and the SDK does not filter on it, so accepting it here
-      // would let a caller narrow a read that public mode cannot narrow.
+      // `is_enabled` is a column, not a parameter: the SDK does not filter on
+      // it, so accepting it here would let a caller narrow a read that public
+      // mode cannot narrow.
       expect(() =>
         entry.params.parse({ tokenId, centrifugeId: "11", isEnabled: true }),
       ).toThrow();
@@ -1353,7 +1371,7 @@ describe("query catalogue (core)", () => {
   });
 
   it("the head entries take no parameters and reject any", () => {
-    expect(catalogue.investorTransactionsHead.params.parse({})).toEqual({});
+    expect(catalogue.investorTransactionsHeads.params.parse({})).toEqual({});
     expect(() =>
       catalogue.tokenSnapshotsHead.params.parse({ limit: 1 }),
     ).toThrow();

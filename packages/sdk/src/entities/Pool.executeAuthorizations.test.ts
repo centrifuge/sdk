@@ -628,7 +628,7 @@ describe('Pool.executeAuthorizations', () => {
       expect(nameOf(rigged.sent[1]!.data)).to.equal('multicall')
     })
 
-    it('wraps a lone managerCall to the pool’s hub chain whose message stays on that chain, whatever its target', async () => {
+    it('sends a lone managerCall to a contract on the pool’s hub chain as the entity does, since it sends no message', async () => {
       const subject = rig({ shareTokenAndRegistrar: [token, registrar] })
       const pool = new Pool(subject.centrifuge, pool33Id)
       const shareClass = new ShareClass(subject.centrifuge, pool, scId33.raw)
@@ -636,8 +636,7 @@ describe('Pool.executeAuthorizations', () => {
       const { entity, executed } = await entityThenExecution(subject, pool, () => shareClass.updateHook(HUB, who))
 
       expect(nameOf(entity[0]!.data)).to.equal('managerCall')
-      expect(nameOf(executed[0]!.data)).to.equal('multicall')
-      expect(inner(executed[0]!.data)).to.deep.equal([entity[0]!.data])
+      expect(executed.map((tx) => tx.data)).to.deep.equal(entity.map((tx) => tx.data))
       expect(executed[0]!.value).to.equal(0n)
     })
 

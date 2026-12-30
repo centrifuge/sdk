@@ -43,10 +43,12 @@ const SPOKE = 2 as CentrifugeId
 const POOL = PoolId.from(HUB, 7)
 const OTHER_POOL = PoolId.from(HUB, 9)
 const sc1 = ShareClassId.from(POOL, 1)
+const sc2 = ShareClassId.from(POOL, 2)
 const USDC_ID = AssetId.from(SPOKE, 1)
 const USDC = addr(0xa1)
 const TOKEN = addr(0x70)
 const OTHER_TOKEN = addr(0x71)
+const TOKEN_2 = addr(0x72)
 const ESCROW = addr(0xe5)
 const OTHER_ESCROW = addr(0xe6)
 const ADMIN = addr(0xad)
@@ -141,6 +143,11 @@ type World = {
   gatewayManagers: HexString[]
   foreignShareAssets: HexString[]
   silentHooks: HexString[]
+  v32Linked: boolean
+  classes: number
+  /** v3.3 SpokeRegistry entries by lowercase address; an address without one is unregistered (pool 0). */
+  v33Holders: Record<string, { pool: bigint; isLinked: boolean } | 'unreadable'>
+  v33Reads: string[]
 }
 
 function world(over: Partial<World> = {}): World {
@@ -175,8 +182,17 @@ function world(over: Partial<World> = {}): World {
     gatewayManagers: [],
     foreignShareAssets: [],
     silentHooks: [],
+    v32Linked: true,
+    classes: 1,
+    v33Holders: {},
+    v33Reads: [],
     ...over,
   }
+}
+
+function v33Entry(w: World, fn: string, address: HexString) {
+  w.v33Reads.push(`${fn}:${address.toLowerCase()}`)
+  return w.v33Holders[address.toLowerCase()] ?? { pool: 0n, isLinked: false }
 }
 
 function scriptFor(w: World, cid: CentrifugeId): Script {
@@ -216,7 +232,7 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
       case 'currency':
         return 840n
       case 'shareClassCount':
-        return 1
+        return w.classes
       case 'hubRequestManager':
         return w.record.includes(Number(args[1]) as CentrifugeId) ? addr(0x99) : zeroAddress
       case 'isRegistered':
@@ -257,6 +273,7 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
       case 'shareToken': {
         const pool = BigInt(args[0] as bigint)
         const scId = (args[1] as string).toLowerCase()
+        if (pool === POOL.raw && w.classes > 1 && scId === sc2.raw.toLowerCase()) return TOKEN_2
         if (pool === POOL.raw) return scId === sc1.raw.toLowerCase() ? TOKEN : new Revert('ShareTokenDoesNotExist')
         if (pool === OTHER_POOL.raw && scId === ShareClassId.from(OTHER_POOL, 1).raw.toLowerCase()) return OTHER_TOKEN
         return new Revert('ShareTokenDoesNotExist')
@@ -279,15 +296,34 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
       case 'vault':
         if (same(address, v32.vaultRegistry)) return zeroAddress
         return new Fail()
-      case 'vaultDetails':
+      case 'vaultDetails': {
+        if (same(address, v33.spokeRegistry)) {
+          const entry = v33Entry(w, fn, args[0] as HexString)
+          if (entry === 'unreadable') return new Fail()
+          return {
+            poolId: entry.pool,
+            scId: sc1.raw,
+            assetId: USDC_ID.raw,
+            asset: USDC,
+            tokenId: 0n,
+            isLinked: entry.isLinked,
+          }
+        }
         return w.vaults.some((vault) => same(vault, args[0] as HexString))
-          ? { assetId: USDC_ID.raw, asset: USDC, tokenId: 0n, isLinked: true }
+          ? { assetId: USDC_ID.raw, asset: USDC, tokenId: 0n, isLinked: w.v32Linked }
           : new Revert('UnknownVault')
+      }
+      case 'tokenDetails': {
+        const entry = v33Entry(w, fn, args[0] as HexString)
+        return entry === 'unreadable' ? new Fail() : [entry.pool, sc1.raw]
+      }
       case 'poolId':
         if (w.vaults.some((vault) => same(vault, address))) return POOL.raw
         if (w.ramps.some((ramp) => same(ramp, address))) return POOL.raw
         return new Fail()
       case 'scId':
+        // With two classes, the second vault belongs to the second one.
+        if (w.classes > 1 && w.vaults[1] && same(w.vaults[1], address)) return sc2.raw
         if (w.vaults.some((vault) => same(vault, address)) || w.ramps.some((ramp) => same(ramp, address)))
           return sc1.raw
         return new Fail()
@@ -361,8 +397,6 @@ function scriptFor(w: World, cid: CentrifugeId): Script {
         if (!w.investments[who]) return new Fail()
         return w.claimable[who]?.[fn === 'maxMint' ? 0 : 1] ?? 0n
       }
-      case 'isLinked':
-        return false
       default:
         return new Fail()
     }
@@ -451,6 +485,49 @@ async function run(w: World, over: Partial<PreCheckCandidates> = {}, options = {
 
 const stops = (report: PreCheckReport) => report.rows.filter((row) => row.severity === 'stop')
 const inSection = (rows: readonly PreCheckRow[], section: string) => rows.filter((row) => row.section === section)
+
+const held = (pool: PoolId, isLinked = false) => ({ pool: pool.raw, isLinked })
+const inPhase = (phase: number) => ({ [`${SPOKE}:${POOL.raw}`]: phase })
+
+const VAULT = addr(0xd1)
+const withVault: Partial<PreCheckCandidates> = {
+  spoke: async () => ({
+    managers: [],
+    vaults: [VAULT],
+    rampInstances: [],
+    ramp: { relayers: [], offrampAssets: [], offrampReceivers: [] },
+    rampClasses: [],
+  }),
+}
+const vaultWorld = (over: Partial<World> = {}) => world({ vaults: [VAULT], ...over })
+
+const VAULT_2 = addr(0xd2)
+const withTwoVaults: Partial<PreCheckCandidates> = {
+  spoke: async () => ({
+    managers: [],
+    vaults: [VAULT, VAULT_2],
+    rampInstances: [],
+    ramp: { relayers: [], offrampAssets: [], offrampReceivers: [] },
+    rampClasses: [],
+  }),
+}
+const twoClassWorld = (over: Partial<World> = {}) => world({ classes: 2, vaults: [VAULT, VAULT_2], ...over })
+
+async function runWithoutRegistry(w: World, over: Partial<PreCheckCandidates> = {}, stack = true) {
+  const spoke = site(w, SPOKE)
+  const sites = new Map<CentrifugeId, PreCheckSite>([
+    [HUB, site(w, HUB)],
+    [SPOKE, { ...spoke, v33: stack ? { ...v33, spokeRegistry: null } : null }],
+  ])
+  return new MigrationPreCheck(POOL, sites, candidates(over), {
+    poolProbe: { cidMax: 1, counterMax: 10, classMax: 2 },
+  }).run()
+}
+
+const registryRows = (report: PreCheckReport) => inSection(report.rows, 'spoke.v33Registry')
+const registryNote = (report: PreCheckReport) =>
+  report.notes.find((note) => note.code === 'spoke.v33Registry.summary')?.text
+const vaultNote = (report: PreCheckReport) => report.notes.find((note) => note.code === 'spoke.vaults.vault')!.text
 
 describe('orderVerdicts', () => {
   it('blocks a desynced pair before the offboard and carries it after', () => {
@@ -790,7 +867,9 @@ describe('MigrationPreCheck', () => {
 
     it('keeps a refusal of an unknown target at info, since the fork walk and not the view decides the move (AS38)', async () => {
       const rows = inSection((await run(held())).rows, 'spoke.escrow.foreign')
-      expect(rows.map((row) => [row.code, row.severity])).to.deep.equal([['spoke.escrow.foreign.notOursRefuses', 'info']])
+      expect(rows.map((row) => [row.code, row.severity])).to.deep.equal([
+        ['spoke.escrow.foreign.notOursRefuses', 'info'],
+      ])
     })
 
     it('reports a hook that does not answer the probe as a non-blocking warn, not as a refusal', async () => {
@@ -935,6 +1014,191 @@ describe('MigrationPreCheck', () => {
     )
   })
 
+  describe("this pool's share tokens and vaults on the v3.3 SpokeRegistry", () => {
+    it('stops on a share token another pool holds, naming the class and the holding pool', async () => {
+      const report = await run(world({ v33Holders: { [TOKEN]: held(OTHER_POOL) } }))
+      const [row, ...rest] = registryRows(report)
+      expect(rest).to.be.empty
+      expect(row).to.include({
+        code: 'spoke.v33Registry.foreignToken',
+        severity: 'stop',
+        blocking: true,
+        step: 'freeze',
+        centrifugeId: SPOKE,
+        source: 'chain',
+        subject: `sc1 token ${TOKEN}`,
+      })
+      expect(row!.refs).to.deep.equal({ address: TOKEN })
+      expect(row!.message).to.include(`registered on v3.3 to pool ${OTHER_POOL.raw}`).and.include('LinkTokens reverts')
+    })
+
+    it('stops on a vault another pool holds, naming the class and the holding pool', async () => {
+      const report = await run(vaultWorld({ v33Holders: { [VAULT]: held(OTHER_POOL) } }), withVault)
+      const [row, ...rest] = registryRows(report)
+      expect(rest).to.be.empty
+      expect(row).to.include({
+        code: 'spoke.v33Registry.foreignVault',
+        severity: 'stop',
+        blocking: true,
+        step: 'freeze',
+        subject: `vault ${VAULT} sc1`,
+      })
+      expect(row!.refs).to.deep.equal({ vault: VAULT })
+      expect(row!.message)
+        .to.include(`registered on v3.3 to pool ${OTHER_POOL.raw}`)
+        .and.include('RegisterVaults reverts')
+    })
+
+    it('says nothing about a token and a vault nobody holds, and counts them', async () => {
+      const report = await run(vaultWorld(), withVault)
+      expect(registryRows(report)).to.be.empty
+      expect(registryNote(report)).to.include('1 of 1 share tokens and 1 of 1 vaults read')
+      expect(registryNote(report)).to.include('0 held by another pool, 0 by this pool, 2 by none')
+    })
+
+    it('says nothing about a token and a vault this pool holds, and counts them', async () => {
+      const own = { [TOKEN]: held(POOL), [VAULT]: held(POOL, true) }
+      const report = await run(vaultWorld({ v33Holders: own }), withVault)
+      expect(registryRows(report)).to.be.empty
+      expect(registryNote(report)).to.include('0 held by another pool, 2 by this pool, 0 by none')
+    })
+
+    it('reads each token and vault once', async () => {
+      const w = vaultWorld()
+      await run(w, withVault)
+      expect(w.v33Reads).to.deep.equal([`tokenDetails:${TOKEN}`, `vaultDetails:${VAULT}`])
+    })
+
+    const both = { [TOKEN]: held(OTHER_POOL), [VAULT]: held(OTHER_POOL) }
+    const registered = `registered on v3.3 to pool ${OTHER_POOL.raw}`
+    const tokenMessage = (call: string) =>
+      `${registered}: LinkTokens reverts (TokenAlreadyRegistered) until Root relinks that pool's class to another token; send no ${call} for this spoke until then`
+    const vaultMessage = (call: string) =>
+      `${registered}: RegisterVaults reverts (AlreadyRegisteredVault) and the registry cannot drop a vault entry, so this spoke cannot be onboarded as it stands; send no ${call} for this spoke until Protocol has decided how to handle the vault`
+    const onboarded = `${registered} although this spoke reads Onboarded: send no activate; this row stays while another pool holds the entry`
+    const atFreeze = ['freeze', tokenMessage('relayFreeze'), 'freeze', vaultMessage('relayFreeze')] as const
+    const phases = [
+      { name: 'None', phase: 0, expected: atFreeze },
+      { name: 'Armed', phase: 1, expected: atFreeze },
+      {
+        name: 'Frozen',
+        phase: 2,
+        expected: ['offboard', tokenMessage('relayOffboard'), 'offboard', vaultMessage('relayOffboard')],
+      },
+      {
+        name: 'Offboarded',
+        phase: 3,
+        expected: [
+          'onboardSpokes',
+          tokenMessage('relayOnboardSpoke'),
+          'onboardSpokes',
+          vaultMessage('relayOnboardSpoke'),
+        ],
+      },
+      { name: 'Onboarded', phase: 4, expected: ['activate', onboarded, 'activate', onboarded] },
+    ] as const
+    for (const { name, phase, expected } of phases) {
+      const [tokenStep, token, vaultStep, vault] = expected
+      it(`names ${tokenStep} for the token and ${vaultStep} for the vault on a spoke at ${name}`, async () => {
+        const report = await run(vaultWorld({ v33Holders: both, spokePhase: inPhase(phase) }), withVault)
+        expect(registryRows(report).map((row) => [row.code, row.severity, row.step, row.message])).to.deep.equal([
+          ['spoke.v33Registry.foreignToken', 'stop', tokenStep, token],
+          ['spoke.v33Registry.foreignVault', 'stop', vaultStep, vault],
+        ])
+      })
+    }
+
+    it('names the second class and vault when only those are held by another pool', async () => {
+      const holders = { [TOKEN_2]: held(OTHER_POOL), [VAULT_2]: held(OTHER_POOL, true) }
+      const report = await run(twoClassWorld({ v32Linked: false, v33Holders: holders }), withTwoVaults)
+      expect(registryRows(report).map((row) => [row.code, row.subject, row.refs])).to.deep.equal([
+        ['spoke.v33Registry.foreignToken', `sc2 token ${TOKEN_2}`, { address: TOKEN_2 }],
+        ['spoke.v33Registry.foreignVault', `vault ${VAULT_2} sc2`, { vault: VAULT_2 }],
+      ])
+      expect(registryNote(report)).to.include('2 of 2 share tokens and 2 of 2 vaults read')
+      expect(registryNote(report)).to.include('2 held by another pool, 0 by this pool, 2 by none')
+      const [first, second] = report.notes.filter((note) => note.code === 'spoke.vaults.vault').map((note) => note.text)
+      expect(first).to.include(`vault ${VAULT} sc1`).and.include('UNLINKED')
+      expect(second).to.include(`vault ${VAULT_2} sc2`).and.include(`held on v3.3 by pool ${OTHER_POOL.raw}`)
+    })
+
+    it('counts every failed read of one kind', async () => {
+      const holders = { [VAULT]: 'unreadable', [VAULT_2]: 'unreadable' } as const
+      const report = await run(twoClassWorld({ v33Holders: holders }), withTwoVaults)
+      expect(registryRows(report).map((row) => [row.code, row.subject])).to.deep.equal([
+        ['spoke.v33Registry.unread', 'vaults unread = 2'],
+      ])
+    })
+
+    it('labels a vault unlinked on v3.2 as unread on v3.3 when the read fails, not as unlinked', async () => {
+      const w = vaultWorld({ v32Linked: false, v33Holders: { [VAULT]: 'unreadable' } })
+      const note = vaultNote(await run(w, withVault))
+      expect(note).to.include('unread on v3.3')
+      expect(note).to.not.include('UNLINKED')
+    })
+
+    it('names freeze on a chain with no migration facade', async () => {
+      const w = world({ v33Holders: { [TOKEN]: held(OTHER_POOL) }, spokePhase: inPhase(3) })
+      const sites = new Map<CentrifugeId, PreCheckSite>([
+        [HUB, site(w, HUB, false)],
+        [SPOKE, site(w, SPOKE, false)],
+      ])
+      const report = await new MigrationPreCheck(POOL, sites, candidates(), {
+        poolProbe: { cidMax: 1, counterMax: 10, classMax: 2 },
+      }).run()
+      expect(registryRows(report).map((row) => row.step)).to.deep.equal(['freeze'])
+    })
+
+    it('counts failed reads as gaps on the steps their stops would name', async () => {
+      const failed = { [TOKEN]: 'unreadable', [VAULT]: 'unreadable' } as const
+      const report = await run(vaultWorld({ v33Holders: failed, spokePhase: inPhase(2) }), withVault)
+      const rows = registryRows(report)
+      expect(rows.map((row) => [row.code, row.severity, row.step, row.subject])).to.deep.equal([
+        ['spoke.v33Registry.unread', 'gap', 'offboard', 'share tokens unread = 1'],
+        ['spoke.v33Registry.unread', 'gap', 'offboard', 'vaults unread = 1'],
+      ])
+      for (const row of rows)
+        expect(row.message).to.include('send no relayOffboard for this spoke until a run of the pre-check reads them')
+      expect(registryNote(report)).to.include('0 of 1 share tokens and 0 of 1 vaults read')
+      expect(registryNote(report)).to.include('0 held by another pool, 0 by this pool, 0 by none')
+    })
+
+    for (const stack of [true, false]) {
+      const chain = stack ? 'a v3.3 stack without a SpokeRegistry' : 'no v3.3 stack'
+      it(`reports one gap on a chain with ${chain}, naming the call to hold and what clears it`, async () => {
+        const report = await runWithoutRegistry(vaultWorld({ spokePhase: inPhase(2) }), withVault, stack)
+        const rows = registryRows(report)
+        expect(rows.map((row) => [row.code, row.severity, row.step])).to.deep.equal([
+          ['spoke.v33Registry.noRegistry', 'gap', 'offboard'],
+        ])
+        expect(rows[0]!.message).to.include(
+          'send no relayOffboard for this spoke until the SDK resolves a v3.3 SpokeRegistry for the chain'
+        )
+        expect(registryNote(report)).to.equal(undefined)
+      })
+    }
+
+    it('labels a vault this pool holds and links as linked on v3.3', async () => {
+      const w = vaultWorld({ v32Linked: false, v33Holders: { [VAULT]: held(POOL, true) } })
+      expect(vaultNote(await run(w, withVault))).to.include('linked on v3.3 (')
+    })
+
+    it('labels a vault another pool holds and links as held, never as linked on v3.3', async () => {
+      const w = vaultWorld({ v32Linked: false, v33Holders: { [VAULT]: held(OTHER_POOL, true) } })
+      const note = vaultNote(await run(w, withVault))
+      expect(note).to.include(`held on v3.3 by pool ${OTHER_POOL.raw}`)
+      expect(note).to.not.include('linked on v3.3')
+      expect(note).to.not.include('UNLINKED')
+    })
+
+    it('labels a vault another pool holds as held even while v3.2 still links it', async () => {
+      const w = vaultWorld({ v33Holders: { [VAULT]: held(OTHER_POOL) } })
+      const note = vaultNote(await run(w, withVault))
+      expect(note).to.include(`held on v3.3 by pool ${OTHER_POOL.raw}`)
+      expect(note).to.not.include('linked:')
+    })
+  })
+
   describe('codes', () => {
     const vault = addr(0xd1)
     const investor = addr(0x1a)
@@ -959,10 +1223,19 @@ describe('MigrationPreCheck', () => {
         run(world(), {
           unreadableSpokes: async () => [{ centrifugeId: 3 as CentrifugeId, reason: 'timed out' }],
         }),
+        run(
+          { ...claimableWorld(), v33Holders: { [TOKEN]: held(OTHER_POOL), [vault]: held(OTHER_POOL) } },
+          claimableCandidates
+        ),
+        run(world({ v33Holders: { [TOKEN]: 'unreadable' } })),
+        runWithoutRegistry(world()),
       ])
       const sectionOf = new Map<string, string>()
       const items = reports.flatMap((report) => [...report.rows, ...report.notes])
       expect(items).to.not.be.empty
+      const registryCodes = PRECHECK_CODES.filter((code) => code.startsWith('spoke.v33Registry.'))
+      expect(items.map((item) => item.code)).to.include.members(registryCodes)
+      expect(registryCodes).to.have.length(5)
       for (const item of items) {
         expect(PRECHECK_CODES, item.section).to.include(item.code)
         expect(item.code.startsWith(`${item.section}.`), `${item.code} in ${item.section}`).to.equal(true)
@@ -1142,6 +1415,22 @@ describe('MigrationPreCheck', () => {
       const report = await sweep(world(), { gatewayLogsFromBlock: GATEWAY_DEPLOYED }, null, [])
       expect(sweepStop(report).map((row) => row.severity)).to.deep.equal(['stop'])
       expect(report.notes.map((note) => note.code)).to.not.include('spoke.managers.gatewaySweep')
+    })
+
+    it('skips the sweep once the offboard landed, so a sweep that would fail is no stop', async () => {
+      for (const phase of [3, 4]) {
+        const report = await sweep(world({ spokePhase: { [`${SPOKE}:${POOL.raw}`]: phase } }), {}, null)
+        expect(sweepStop(report), `phase ${phase}`).to.deep.equal([])
+        const codes = report.notes.map((note) => note.code)
+        expect(codes).to.include('spoke.managers.gatewaySweepSkipped')
+        expect(codes).to.not.include('spoke.managers.gatewaySweep')
+      }
+    })
+
+    it('still sweeps a frozen spoke, before the offboard removed the managers', async () => {
+      const report = await sweep(world({ spokePhase: { [`${SPOKE}:${POOL.raw}`]: 2 } }), {}, null)
+      expect(sweepStop(report).map((row) => row.severity)).to.deep.equal(['stop'])
+      expect(report.notes.map((note) => note.code)).to.not.include('spoke.managers.gatewaySweepSkipped')
     })
 
     it('takes an empty sweep from the verified deployment block as a measurement', async () => {

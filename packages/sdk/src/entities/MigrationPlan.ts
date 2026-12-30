@@ -16,6 +16,9 @@ import { encodeAbiParameters, keccak256, toHex, zeroAddress } from 'viem'
 import type { HexString } from '../types/index.js'
 import { protocolErrorName } from '../utils/protocolErrors.js'
 import type { CentrifugeId, PoolId } from '../utils/types.js'
+import type { MessageV3_3 } from '../types/transaction.js'
+import { BatchGasLimitExceededError } from '../utils/gas.js'
+import { onboardSliceMessages } from './PoolMigration.js'
 import type { MigrationOperation, PoolMigration, RelayPhase, SpokeStepsBlock } from './PoolMigration.js'
 
 export type MigrationPlanPhase = 'arm' | 'freeze' | 'offboard' | 'onboardHub' | 'onboardSpokes' | 'activate'
@@ -170,7 +173,7 @@ export type PlanCall = {
   destinations: CentrifugeId[]
   hubStep: boolean
   signer: 'operator' | 'anyone'
-  /** The message the call sends across the lane, priced by the quote; a relayed step unless set. */
+  /** The message the call sends across the lane, priced by the quote; a relayed step unless set. An onboard slice is priced as its whole batch instead. */
   message?: MessageTypeV3_3
 }
 
@@ -277,6 +280,10 @@ export interface MigrationPlanDriver {
   simulate(call: PlanCall, after: readonly PlanCall[]): Promise<PlanSimulation>
   ceiling(centrifugeId: CentrifugeId): Promise<BatchCeiling>
   quote(executeOn: CentrifugeId, destinations: CentrifugeId[], message: MessageTypeV3_3): Promise<bigint>
+  /** The fee of one batch of `messages` from `executeOn` toward `destination`, as the Gateway charges it. */
+  quoteBatch(executeOn: CentrifugeId, destination: CentrifugeId, messages: MessageV3_3[]): Promise<bigint>
+  /** The classes among `scIds` whose v3.3 hub price was computed, which the onboard relay notifies. */
+  pricedClasses(scIds: readonly string[]): Promise<string[]>
   hubTransactionGasLimit(): Promise<bigint>
   build(operation: MigrationOperation, executeOn: CentrifugeId): { to: HexString; data: HexString }
 }
@@ -1289,14 +1296,36 @@ export class MigrationPlanner {
 
   private async priced(call: PlanCall): Promise<PlanCall> {
     if (call.destinations.length === 0 || call.value !== 0n) return call
+    if (call.operation?.name === 'relayOnboardSpoke') {
+      const { input } = call.operation.args
+      const messages = onboardSliceMessages(this.cfg.poolId, input, await this.driver.pricedClasses(input.scIds))
+      let value = 0n
+      for (const destination of call.destinations)
+        value += await this.driver.quoteBatch(call.executeOn, destination, messages)
+      return { ...call, value }
+    }
     return {
       ...call,
       value: await this.quote(call.executeOn, call.destinations, call.message ?? MessageTypeV3_3.ManagerCallFromHub),
     }
   }
 
+  /** `priced`, or null with the step stopped when the batch is over the lane's `maxBatchGasLimit` and `count` cannot shrink. */
+  private async pricedOrSmaller(call: PlanCall, count: number): Promise<PlanCall | 'smaller' | null> {
+    try {
+      return await this.priced(call)
+    } catch (error) {
+      if (!(error instanceof BatchGasLimitExceededError)) throw error
+      if (count > 1) return 'smaller'
+      if (call.hubStep) this.stop(call.label, call.centrifugeId, error.message)
+      else this.stopSpoke(call.label, call.centrifugeId, error.message)
+      return null
+    }
+  }
+
   private async run1(call: PlanCall, rows: PayloadRow[], slice: { index: number; count: number } | null = null) {
-    const priced = await this.priced(call)
+    const priced = await this.pricedOrSmaller(call, 1)
+    if (priced === null || priced === 'smaller') return
     const hubPhase = await this.hubPhase()
     const spokePhase = await this.spokePhase(priced.centrifugeId)
     const after = slice === null ? [] : this.after(priced.centrifugeId)
@@ -1307,7 +1336,8 @@ export class MigrationPlanner {
 
   /** `MigrationWalk._offer`: a refusal read as "smaller" is silent, a landing over the slice target is cut back, anything else is recorded. */
   private async offer(call: PlanCall, rows: PayloadRow[], cid: CentrifugeId, count: number): Promise<boolean> {
-    const priced = await this.priced(call)
+    const priced = await this.pricedOrSmaller(call, count)
+    if (priced === 'smaller' || priced === null) return false
     const hubPhase = await this.hubPhase()
     const spokePhase = await this.spokePhase(cid)
     const after = this.after(cid)

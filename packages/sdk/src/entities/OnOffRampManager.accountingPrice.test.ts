@@ -75,7 +75,7 @@ function createSubject({
   hubChain = hubCentrifugeId,
   hubVersion = '3.2' as '3.2' | '3.3',
   spokeVersion = 'v3.2' as 'v3.2' | 'v3.3',
-  mode = 'build' as 'build' | 'sign',
+  mode = 'build' as 'build' | 'sign' | 'plan',
   spokeContext = { spoke, onOffRampFactory: factory, accountingToken } as Record<string, unknown>,
   rampAccountingToken = accountingToken as string | Error,
   registered,
@@ -91,8 +91,8 @@ function createSubject({
   hubChain?: number
   hubVersion?: '3.2' | '3.3'
   spokeVersion?: 'v3.2' | 'v3.3'
-  // 'build' yields the raw hub batch, as buildOnly and batches do; 'sign' sends it.
-  mode?: 'build' | 'sign'
+  // 'build' yields the raw hub batch, as buildOnly and batches do; 'sign' sends it; 'plan' lists what it would send.
+  mode?: 'build' | 'sign' | 'plan'
   spokeContext?: Record<string, unknown>
   rampAccountingToken?: string | Error
   registered?: Map<bigint, AssetId>
@@ -185,6 +185,7 @@ function createSubject({
   })
 
   const sent: { centrifugeId: number; data: `0x${string}` }[] = []
+  const plan: { title: string; centrifugeId: number }[] = []
   const transacts: { centrifugeId: number; switchChain: boolean }[] = []
   const isPoolManager = sinon.stub().resolves(isManager)
 
@@ -225,7 +226,9 @@ function createSubject({
         const ctx =
           mode === 'build'
             ? { isBatching: true, isBuilding: true, signingAddress, centrifugeId, root }
-            : { isBatching: false, signingAddress, centrifugeId, root, walletClient, publicClient }
+            : mode === 'plan'
+              ? { isBatching: false, plan, signingAddress, centrifugeId, root }
+              : { isBatching: false, signingAddress, centrifugeId, root, walletClient, publicClient }
         const result = callback(ctx)
         if (isObservable(result)) return result.subscribe(subscriber)
         ;(async () => {
@@ -259,7 +262,12 @@ function createSubject({
       ? encodeHubManagerCall(hubContext as any, {
           centrifugeId: rampCentrifugeId,
           target: ramp,
-          payload: encodeOnOffRampPayload({ kind: 'offramp', assetId: usdcAssetId.toString(), receiver, enabled: true }),
+          payload: encodeOnOffRampPayload({
+            kind: 'offramp',
+            assetId: usdcAssetId.toString(),
+            receiver,
+            enabled: true,
+          }),
           label: 'OnOffRamp.offramp',
           refund: signingAddress,
         })
@@ -283,6 +291,7 @@ function createSubject({
     registerAsset,
     isPoolManager,
     transacts,
+    plan,
     getClient: root.getClient as sinon.SinonStub,
     classify: root._classifyHubCalls as sinon.SinonStub,
     sent,
@@ -517,6 +526,30 @@ describe('OnOffRampManager accounting-token price notification', () => {
         s.offrampCall(),
         s.notifyAssetPriceCall(withdrawAccountingAssetId),
       ])
+    })
+  })
+
+  describe('planning (planTransactions)', () => {
+    it('plans the one priced hub transaction when the token is registered, sending nothing', async () => {
+      const s = createSubject({ mode: 'plan' })
+
+      await emitted(s.manager.setReceiver(usdcAssetId, receiver))
+
+      expect(s.plan).to.deep.equal([{ title: 'Enable Receiver', centrifugeId: hubCentrifugeId }])
+      expect(s.sent).to.have.length(0)
+    })
+
+    it('plans the spoke registration before the hub update when the token is unregistered, registering nothing', async () => {
+      const s = createSubject({ ...v33, mode: 'plan', registered: new Map() })
+
+      await emitted(s.manager.setReceiver(usdcAssetId, receiver))
+
+      expect(s.plan).to.deep.equal([
+        { title: 'Register asset', centrifugeId: rampCentrifugeId },
+        { title: 'Enable Receiver', centrifugeId: hubCentrifugeId },
+      ])
+      expect(s.registerAsset.called).to.equal(false)
+      expect(s.sent).to.have.length(0)
     })
   })
 

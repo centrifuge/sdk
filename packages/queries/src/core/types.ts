@@ -263,16 +263,12 @@ export interface RampAssetRef {
  * Field for field the frozen SDK shape `OffRampAddressRow` (`sdk-types.ts`);
  * backs `onOffRampManager.receivers()`.
  *
- * `isEnabled` is NOT carried, even though `chain_v1.off_ramp_address` has the
- * column and the parity doc selects it. The frozen shape does not declare it
- * and the SDK's `receivers()` does not read it, so adding it would widen the
- * REST body past what public mode returns for the same call. A caller who wants
- * disabled receivers filtered has to say so as a parameter, which no SDK method
- * asks for today.
+ * `chain_v1.off_ramp_address.is_enabled` is nullable; a null reads as `false`.
  */
 export interface OffRampAddress {
   assetAddress: string;
   receiverAddress: string;
+  isEnabled: boolean;
   asset: RampAssetRef | null;
 }
 
@@ -280,9 +276,8 @@ export interface OffRampAddress {
  * One off-ramp relayer of a share class on one network (issue #34).
  *
  * Field for field the frozen SDK shape `OffRampRelayerRow` (`sdk-types.ts`);
- * backs `onOffRampManager.relayers()`. Here `isEnabled` IS part of the frozen
- * shape — the SDK returns the rows verbatim and the caller decides — so it is
- * carried, unlike on {@link OffRampAddress}.
+ * backs `onOffRampManager.relayers()`. The SDK returns the rows verbatim,
+ * `isEnabled` included, and the caller decides.
  */
 export interface OffRampRelayer {
   address: string;
@@ -880,7 +875,7 @@ export type ManagerCrosschainProgress = "CanManage" | "CanNotManage";
  * a real and common projection state — a manager whose grants were all revoked
  * — and is returned as-is rather than filtered: the read endpoint serves the
  * projected rows and consumers filter by the flag they care about, which is
- * what `pool.poolManagers()` (`isHubManager`) and `pool.balanceSheetManagers()`
+ * what `pool.poolManagers()` (`isHubManager`) and `pool.spokeManagers()`
  * (`isBalancesheetManager`) do entity-side.
  */
 export interface PoolManager {
@@ -894,7 +889,7 @@ export interface PoolManager {
    * confirmed on the spoke; `null` once settled.
    *
    * Distinct from `isBalancesheetManager`, which is the CONFIRMED state. The
-   * SDK's `balanceSheetManagerStatus()` surfaces both so an operator can see a
+   * SDK's `spokeManagerStatus()` surfaces both so an operator can see a
    * change in transit, while `isBalanceSheetManager()` — the actual
    * authorization check — reads only the confirmed flag.
    */
@@ -1356,6 +1351,38 @@ export interface InvestorOrderHistory {
   items: InvestorOrderHistoryItem[];
 }
 
+export type MembershipChangeKind = "member" | "freeze" | "unfreeze";
+
+export type MembershipChangeSource = "hub" | "hook";
+
+export interface MembershipChangeItem {
+  id: string;
+  at: string;
+  kind: MembershipChangeKind;
+  validUntil: string | null;
+  source: MembershipChangeSource;
+  sender: string | null;
+  tokenId: string;
+  centrifugeId: string;
+  address: string;
+  txHash: string;
+}
+
+export interface InvestorMembershipChanges {
+  items: MembershipChangeItem[];
+}
+
+export interface PoolMembershipChangeItem extends MembershipChangeItem {
+  poolId: string;
+  projectedSeq: string;
+}
+
+export interface MembershipChangesSince {
+  items: PoolMembershipChangeItem[];
+  lastSeq: string | null;
+  mayHoldMore: boolean;
+}
+
 export type PoolActivityAction =
   "nav_updated" | "orders_approved" | "orders_issued" | "orders_revoked";
 
@@ -1393,6 +1420,13 @@ export interface InvestorTransaction {
   currencyAsset: { decimals: number; symbol: string | null } | null;
   /** Joined share-token display info; null when the token is unknown. */
   token: { decimals: number | null } | null;
+  /**
+   * The investor on the other side of the same transfer log. Null for any other
+   * row and when that side is a protocol address, which has no row.
+   */
+  counterpartyAccount: string | null;
+  /** The share class's last price published by `createdAt`, D18; null when it had none. */
+  tokenPriceAt: string | null;
 }
 
 /** One share-token snapshot row (price + trigger provenance). */
@@ -1405,6 +1439,74 @@ export interface TokenSnapshot {
   triggerTxHash: string | null;
   tokenPrice: string | null;
   tokenPriceComputedAt: string | null;
+  /** The price of the token's snapshot before this one; null when it had none. */
+  previousTokenPrice: string | null;
+}
+
+/** The share price one network holds for a token, as its last update left it. */
+export interface TokenInstancePrice {
+  tokenId: string;
+  poolId: string;
+  centrifugeId: string;
+  symbol: string | null;
+  /** D18. */
+  tokenPrice: string;
+  computedAt: string;
+  /** The last message the network's token took in; not always the price update. */
+  txHash: string | null;
+}
+
+/** An investor request whose cross-chain message still waits for its gas to be paid. */
+export interface UnderpaidRequest {
+  payloadId: string;
+  payloadIndex: number;
+  messageId: string;
+  messageIndex: number;
+  poolId: string;
+  tokenId: string;
+  fromCentrifugeId: string;
+  toCentrifugeId: string;
+  underpaidAt: string;
+  underpaidAtBlock: number | null;
+  underpaidAtTxHash: string | null;
+  /** The decoded request, e.g. `DepositRequest` or `CancelRedeemRequest`. */
+  requestType: string;
+  investor: string | null;
+  /** Assets of a deposit request or shares of a redeem request, in base units. */
+  amount: string | null;
+  asset: { decimals: number; symbol: string | null } | null;
+  token: { decimals: number | null; symbol: string | null } | null;
+}
+
+/** An asset or share amount moved by a Basin, with its display info when the indexer knows it. */
+export interface BasinActivityAmount {
+  address: string | null;
+  amount: string;
+  decimals: number | null;
+  symbol: string | null;
+}
+
+/** A Basin swap or the start of a Basin redeem request. */
+export interface BasinActivity {
+  kind: "swap" | "redeem_request";
+  /** The row's identity within its timestamp; see {@link TimeWatermark}. */
+  rowKey: string;
+  timestamp: string;
+  blockNumber: number;
+  txHash: string;
+  centrifugeId: string;
+  poolId: string;
+  tokenId: string;
+  basinAddress: string;
+  /** The swap's sender or the request's redeemer. */
+  account: string;
+  /** The swap's receiver; null for a redeem request. */
+  receiver: string | null;
+  /** Null for a redeem request. */
+  direction: BasinSwapDirection | null;
+  amountIn: BasinActivityAmount;
+  /** For a redeem request, the collateral quoted for the shares. */
+  amountOut: BasinActivityAmount;
 }
 
 /**
@@ -1542,15 +1644,49 @@ export interface HoldingEscrowSnapshot {
 }
 
 /**
- * The highest `(createdAtBlock, createdAtTxHash, createdAtLogIndex)` tuple of
- * a ledger table — the ingestion watermark head. Null when the table is
- * empty. Consumers compare their stored cursor against this to detect a
- * projection rebuild (cursor ahead of head -> reset).
+ * An investor account whose shares the hub executed and that has not claimed
+ * them all on that network: one row per pool, token, network and account.
+ */
+export interface UnclaimedDeposit {
+  poolId: string;
+  tokenId: string;
+  centrifugeId: string;
+  /** Lower-cased. */
+  account: string;
+  /** ISO time of the earliest `DEPOSIT_CLAIMABLE` row in the window. */
+  claimableAt: string;
+}
+
+/** Where a page of {@link UnclaimedDeposit} ended: the key of its last row. */
+export interface UnclaimedDepositKey {
+  poolId: string;
+  tokenId: string;
+  centrifugeId: string;
+  account: string;
+}
+
+/**
+ * A position in ONE network's ledger rows: `(createdAtBlock, createdAtLogIndex,
+ * type:account)`. Block heights of two networks have no common order, so a
+ * watermark is only comparable with rows of its own network.
+ *
+ * `rowKey` separates the rows one log writes, such as both sides of a transfer.
  */
 export interface BlockWatermark {
   blockNumber: number;
-  txHash: string;
   logIndex: number;
+  rowKey: string;
+}
+
+/** The last ledger row of a network; a network without rows has no head. */
+export interface NetworkHead extends BlockWatermark {
+  centrifugeId: string;
+}
+
+/** A position in rows ordered by `(timestamp, rowKey)`. */
+export interface TimeWatermark {
+  timestamp: string;
+  rowKey: string;
 }
 
 /**
@@ -1577,6 +1713,18 @@ export interface SnapshotWatermark {
   triggerBlockNumber: number;
   trigger: string;
   rowKey: string;
+}
+
+/**
+ * One share token of a pool on one network where it is active: what a
+ * per-token, per-network setting (a bot workflow) is keyed by, and the address
+ * its hook is read from.
+ */
+export interface PoolToken {
+  tokenId: string;
+  symbol: string | null;
+  centrifugeId: string;
+  address: string;
 }
 
 /** Share-token display metadata (ingestion token-meta cache). */

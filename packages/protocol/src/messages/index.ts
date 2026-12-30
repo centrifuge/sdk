@@ -174,7 +174,7 @@ export interface CrosschainMessageV3_3 {
   readonly poolId: string;
   /** `UpdateVault` only. */
   readonly subtype?: number;
-  /** Share transfers and hub manager calls: `GasService` adds it to the message's gas. */
+  /** Share transfers, hub manager calls and vault updates: `GasService` adds it to the message's gas. */
   readonly extraGasLimit?: bigint;
 }
 
@@ -527,6 +527,7 @@ const EXTRA_GAS_LIMIT_OFFSET_V3_3: Partial<Record<MessageTypeV3_3, number>> = {
   [MessageTypeV3_3.InitiateTransferShares]: 91,
   [MessageTypeV3_3.ExecuteTransferShares]: 73,
   [MessageTypeV3_3.ManagerCallFromHub]: 41,
+  [MessageTypeV3_3.UpdateVault]: 74,
 };
 
 /** True iff a v3.3 `type`'s payload carries a pool id. */
@@ -553,7 +554,7 @@ export function isPoolDependentV3_3(type: MessageTypeV3_3): boolean {
  *   id it configures. Without one it prices against the global set.
  *
  * `extraGasLimit` is written where `MessageLib.messageExtraGasLimit` reads it,
- * for the two share-transfer messages and `ManagerCallFromHub`: `GasService`
+ * for the two share-transfer messages, `ManagerCallFromHub` and `UpdateVault`: `GasService`
  * adds it to the message's gas, so a message that carries one costs more than
  * the empty form. `TokenBridge` forwards its per-share-class gas limits into
  * the transfers; a remote `ShareManager` revoke carries `SHARE_REVOKE_EXTRA_GAS`.

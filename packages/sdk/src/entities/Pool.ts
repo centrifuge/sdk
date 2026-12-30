@@ -25,6 +25,9 @@ import {
 } from '@centrifuge/protocol'
 import type {
   CrosschainMessageRow,
+  OnchainPmExecutionRow,
+  PoolRoleRow,
+  PoolAuthorizationSenderRow,
   PoolAdapterRow,
   PoolManagerRow,
   PoolMigrationRow,
@@ -65,7 +68,14 @@ import { peekHubCall } from '../utils/hubCallMessages.js'
 import { isSetAdapters } from '../utils/hubExecutionRules.js'
 import { settlesOrders } from '../utils/orderSettlements.js'
 import { addressToBytes32, generateShareClassSalt } from '../utils/index.js'
-import { builderContext, encodeHubManagerCall, isV3_3, poolEscrowAt } from '../utils/protocolVersion.js'
+import { PROTOCOL_GUARDIAN_SAFE_ABI } from '../utils/protocolGuardian.js'
+import {
+  balanceSheetAddress,
+  builderContext,
+  encodeHubManagerCall,
+  isV3_3,
+  poolEscrowAt,
+} from '../utils/protocolVersion.js'
 import { repeatOnEvents } from '../utils/rx.js'
 import {
   assertNotBatching,
@@ -87,6 +97,15 @@ import {
 } from '../utils/workflowExecute.js'
 import { Basin } from './Basin.js'
 import { computePolicyRoot } from './OnchainPM.js'
+import { onchainPMExecutionsLimit, toOnchainPMExecutions, type OnchainPMExecution } from './onchainPmExecutions.js'
+import { toPoolRoles, type PoolRole } from './poolRoles.js'
+import {
+  labelPoolRoles,
+  protocolContractName,
+  type ProtocolContract,
+  type RoleChainContracts,
+} from './poolRoleContracts.js'
+import { toPoolVetoes, type PoolVeto } from './poolVetoes.js'
 import {
   assertRootReproduces,
   compileLeaf,
@@ -131,6 +150,7 @@ import {
   migrationFingerprint,
   migrationOperationChain,
   migrationOperationMessages,
+  migrationPricedScIds,
   migrationRelayTargets,
   migrationRecordName,
   MigrationSimulationError,
@@ -145,7 +165,12 @@ import {
   type PoolMigration,
 } from './PoolMigration.js'
 import { deriveMigrationHubInputs, deriveMigrationSpokeInputs } from './migrationInputsRead.js'
-import { activeSpokesOf, migrationSpokeCandidates, type MigrationSpokeCandidates } from './migrationSpokes.js'
+import {
+  activeSpokesOf,
+  chainsThatCanHold,
+  migrationSpokeCandidates,
+  type MigrationSpokeCandidates,
+} from './migrationSpokes.js'
 import { deriveMigrationPlan, migrationPlanKey, rampIdsOf, type MigrationPlanOptions } from './migrationPlanRead.js'
 import type { MigrationRampId } from './migrationLanes.js'
 import {
@@ -179,6 +204,12 @@ import {
   type CrosschainMessagesFilter,
 } from './crosschainMessages.js'
 
+function uniqueBy<T>(items: readonly T[], key: (item: T) => string): T[] {
+  const seen = new Map<string, T>()
+  for (const item of items) if (!seen.has(key(item))) seen.set(key(item), item)
+  return [...seen.values()]
+}
+
 /**
  * HubRegistry declares three same-arity `decimals` overloads (`uint128` asset id, `uint256` asset,
  * `uint64` pool id), each with its own selector. viem does resolve a `bigint` argument to the
@@ -206,14 +237,37 @@ export type AdapterProgress = 'Enabled' | 'Disabled' | null
  */
 export type ManagerProgress = 'CanManage' | 'CanNotManage' | null
 
-/** Per-manager live + in-flight state for a pool, as returned by {@link Pool.balanceSheetManagerStatus}. */
-export type BalanceSheetManagerStatus = {
+/** The protocol contract a spoke manager is on its own chain, or `'Custom'` for any other address. */
+export type SpokeManagerType = 'AsyncRequestManager' | 'SyncManager' | 'QueueManager' | 'ShareManager' | 'Custom'
+
+/** Per-manager live + in-flight state for a pool, as returned by {@link Pool.spokeManagerStatus}. */
+export type SpokeManagerStatus = {
   address: HexString
   centrifugeId: number
-  type: 'AsyncRequestManager' | 'SyncManager' | 'Custom'
+  type: SpokeManagerType
   /** The live, confirmed state on the spoke chain. */
   isBalancesheetManager: boolean
   crosschainInProgress: ManagerProgress
+}
+
+/** @deprecated Renamed to {@link SpokeManagerStatus}. */
+export type BalanceSheetManagerStatus = SpokeManagerStatus
+
+/** The protocol contracts of one chain that can be spoke managers, by lowercase address. */
+function spokeManagerTypes(context: {
+  asyncRequestManager: HexString
+  syncManager: HexString
+  queueManager?: HexString
+  shareManager?: HexString
+}): Map<string, SpokeManagerType> {
+  const types = new Map<string, SpokeManagerType>([
+    [context.asyncRequestManager.toLowerCase(), 'AsyncRequestManager'],
+    [context.syncManager.toLowerCase(), 'SyncManager'],
+  ])
+  if (context.queueManager) types.set(context.queueManager.toLowerCase(), 'QueueManager')
+  // Only v3.3 deploys a ShareManager, so a v3.2 chain never types one.
+  if (context.shareManager) types.set(context.shareManager.toLowerCase(), 'ShareManager')
+  return types
 }
 
 /** Per-deployed-address live + in-flight balance sheet manager state, as returned by {@link PoolNetwork.onOfframpManagerStatus}. */
@@ -451,37 +505,213 @@ export class Pool extends Entity {
   }
 
   /**
-   * Get the managers on the Balance Sheet.
+   * Get the spoke managers: the managers on each network's Balance Sheet.
    * These managers can transfer funds to and from the balance sheet.
    */
-  balanceSheetManagers() {
+  spokeManagers() {
     // Uncached on purpose: this is the set authorization checks read (`isBalanceSheetManager`), and a
     // grant or revoke lands here between a manager acting and the UI reflecting it. A stale cached
     // answer would either hide a live manager or vouch for a revoked one, so each subscriber reads
     // through. The underlying `_managers()` indexer query is itself cached, so this is not a chain
     // fetch per subscriber.
-    return this._query(null, () => {
-      return combineLatest([this._managers(), this._root.protocolContext(this.id)]).pipe(
-        map(([managers, { asyncRequestManager, syncManager }]) => {
-          return managers
+    return this._query(null, () =>
+      this._typedSpokeManagers().pipe(
+        map((managers) =>
+          managers
             .filter((manager) => manager.isBalancesheetManager)
-            .map((manager) => {
-              let type = 'Custom'
-              if (manager.address.toLowerCase() === asyncRequestManager.toLowerCase()) {
-                type = 'AsyncRequestManager'
-              } else if (manager.address.toLowerCase() === syncManager.toLowerCase()) {
-                type = 'SyncManager'
-              }
+            .map(({ address, centrifugeId, type }) => ({ address, centrifugeId, type }))
+        )
+      )
+    )
+  }
 
-              return {
-                address: manager.address,
-                centrifugeId: manager.centrifugeId,
-                type,
-              }
-            })
+  /** @deprecated Renamed to {@link spokeManagers}. */
+  balanceSheetManagers() {
+    return this.spokeManagers()
+  }
+
+  /**
+   * The pool's protocol roles on every network, read from the indexer: bridgers, gateway and adapter managers,
+   * failover stewards, accounting token minters, NAV managers, price feeders, hook managers, share token wards,
+   * request managers and sentinels, each with the contract that granted it, and the spoke managers (`SpokeManager`, one
+   * per holder and network, from the set {@link spokeManagers} reads). A holder that is a protocol contract carries its
+   * name (`holderContract`). The hub managers are not listed here; read them with {@link poolManagers}. A spoke manager
+   * whose grant or removal is still in transit is read with {@link spokeManagerStatus}. A `SpokeManager` is always
+   * enabled and never stale: the indexer's manager row says neither which BalanceSheet granted it nor that it was revoked,
+   * so `includeRevoked` and `includeStale` do not apply to it, and it names the BalanceSheet of the version that applies
+   * to the pool now. A network whose protocol context cannot be read lists no spoke managers. A grant made by a contract of a protocol version that no longer
+   * applies to the pool on that network (a v3.2 HubRegistry after the pool moved to v3.3) is stale and left out. A
+   * display read, never an authorization decision: a grant made moments ago is missing until the indexer has processed it.
+   * @param options.includeRevoked Also list revoked grants, with `isEnabled: false` (default: false).
+   * @param options.includeStale Also list stale grants, with `stale: true` (default: false).
+   * @returns A query: await it for the roles or subscribe to it for updates. Empty when the pool has none.
+   */
+  roles(options: { includeRevoked?: boolean; includeStale?: boolean } = {}): Query<PoolRole[]> {
+    const includeRevoked = options.includeRevoked === true
+    const includeStale = options.includeStale === true
+    return this._query(['roles', this.id.toString(), includeRevoked, includeStale], () =>
+      combineLatest([
+        this._root._queryData<PoolRoleRow[], PoolRole[]>('poolRoles', { poolId: this.id.toString() }, (rows) =>
+          toPoolRoles(rows, includeRevoked)
+        ),
+        // The spoke managers and the contract names only add to the list: a failed read leaves them out, not the roles.
+        this._managers().pipe(
+          catchError((error) => {
+            console.warn(`pool.roles(): the spoke managers of pool ${this.id} could not be read`, error)
+            return of([])
+          })
+        ),
+      ]).pipe(
+        switchMap(async ([granted, managers]) => {
+          const spoke = uniqueBy(
+            managers.filter((manager) => manager.isBalancesheetManager),
+            (manager) => `${manager.centrifugeId}:${manager.address}`
+          )
+          const chains = [
+            ...new Set([
+              ...granted.flatMap((role) => [role.centrifugeId, role.holderCentrifugeId]),
+              ...spoke.map((manager) => manager.centrifugeId),
+            ]),
+          ]
+          if (chains.length === 0) return []
+          const contracts = await this._roleChainContracts(chains)
+          const spokeRoles = spoke.flatMap((manager): PoolRole[] => {
+            const balanceSheet = contracts.get(manager.centrifugeId)?.balanceSheet
+            if (!balanceSheet) {
+              console.warn(
+                `pool.roles(): the spoke managers of pool ${this.id} on centrifugeId ${manager.centrifugeId} are left ` +
+                  `out, since the pool's protocol context there could not be read to name the BalanceSheet that granted them`
+              )
+              return []
+            }
+            return [{
+              role: 'SpokeManager',
+              centrifugeId: manager.centrifugeId,
+              sourceAddress: balanceSheet,
+              shareClassId: null,
+              holder: manager.address,
+              holderCentrifugeId: manager.centrifugeId,
+              isEnabled: true,
+              current: null,
+              updatedAt: null,
+              holderContract: null,
+              stale: false,
+            }]
+          })
+          return labelPoolRoles([...granted, ...spokeRoles], contracts, includeStale)
         })
       )
-    })
+    )
+  }
+
+  /**
+   * What each network the roles are on knows about their addresses: one address book lookup, the pool's protocol
+   * context, one ProtocolGuardian `safe()` read, the OnchainPM address, the pool's MerkleProofManager and the on/off
+   * ramp managers of each share class. A read that fails leaves its part empty, so a role keeps no name rather than
+   * failing the list; a failed address book read leaves every name null. Cached per set of networks for five minutes,
+   * so an indexer poll of the roles does not read the chain again.
+   * @internal
+   */
+  _roleChainContracts(chains: readonly CentrifugeId[]): Promise<Map<CentrifugeId, RoleChainContracts>> {
+    const sorted = [...chains].sort((a, b) => a - b)
+    return firstValueFrom(
+      this._query(['roleChainContracts', ...sorted], () => defer(() => this.#readRoleChainContracts(sorted)), {
+        observableCacheTime: 5 * 60_000,
+      })
+    )
+  }
+
+  async #readRoleChainContracts(chains: readonly CentrifugeId[]): Promise<Map<CentrifugeId, RoleChainContracts>> {
+    const root = this._root
+    const book = await root
+      ._addressBook()
+      .then(({ book }) => book)
+      .catch((error) => {
+        console.warn('pool.roles(): the address book could not be read, so no role holder is named', error)
+        return null
+      })
+    const shareClassIds = await firstValueFrom(this.shareClasses())
+      .then((shareClasses) => shareClasses.map((shareClass) => shareClass.id.toString()))
+      .catch(() => [] as string[])
+    const entries = await Promise.all(
+      chains.map(async (centrifugeId): Promise<[CentrifugeId, RoleChainContracts]> => {
+        const addresses = book?.networks?.[root.config.environment]?.chains?.[String(centrifugeId)]?.addresses
+        const context = await firstValueFrom(root.protocolContext({ poolId: this.id, centrifugeId })).catch(() => null)
+        const deployments = new Map<string, ProtocolContract>()
+        const add = (address: unknown, key: string) => {
+          if (typeof address === 'string') {
+            deployments.set(address.toLowerCase(), { key, name: protocolContractName(key), protocolVersion: null })
+          }
+        }
+        const client = context ? await firstValueFrom(root.getClient(centrifugeId)).catch(() => null) : null
+        await Promise.all([
+          context?.protocolGuardian && client
+            ? client
+                .readContract({ address: context.protocolGuardian, abi: PROTOCOL_GUARDIAN_SAFE_ABI, functionName: 'safe' })
+                .then((safe: unknown) => add(safe, 'protocolGuardianSafe'))
+                .catch(() => undefined)
+            : undefined,
+          context?.onchainPMFactory && client
+            ? client
+                .readContract({
+                  address: context.onchainPMFactory,
+                  abi: context.contractAbis.OnchainPMFactory,
+                  functionName: 'getAddress',
+                  args: [this.id.raw],
+                })
+                .then((address: unknown) => add(address, 'onchainPM'))
+                .catch(() => undefined)
+            : undefined,
+          firstValueFrom(new PoolNetwork(root, this, centrifugeId)._deployedMerkleProofManagerAddress())
+            .then((address) => add(address, 'merkleProofManager'))
+            .catch(() => undefined),
+          ...shareClassIds.map((tokenId) =>
+            firstValueFrom(
+              root._queryData<{ address: string }[]>('onOffRampManagers', {
+                tokenId,
+                centrifugeId: centrifugeId.toString(),
+              })
+            )
+              .then((ramps) => ramps.forEach((ramp) => add(ramp.address, 'onOffRampManager')))
+              .catch(() => undefined)
+          ),
+        ])
+        const poolContracts = context
+          ? new Set(
+              Object.values(context as unknown as Record<string, unknown>)
+                .filter((value): value is string => typeof value === 'string' && value.startsWith('0x'))
+                .map((value) => value.toLowerCase())
+            )
+          : null
+        return [
+          centrifugeId,
+          {
+            book: (address) => addresses?.[address.toLowerCase() as HexString],
+            poolContracts,
+            protocolVersion: context?.protocolVersion ?? null,
+            balanceSheet: context ? (balanceSheetAddress(context).toLowerCase() as HexString) : null,
+            deployments,
+          },
+        ]
+      })
+    )
+    return new Map(entries)
+  }
+
+  /**
+   * The vetoes of the pool's scheduled authorizations: each cancel a Supervisor of the pool made, with the sentinel
+   * behind it when the indexer can name one. A display read from the indexer, which needs centrifuge/api-v4#153: on an
+   * indexer before it the query fails, and {@link authorizations} is not affected.
+   * @returns A query: await it for the vetoes or subscribe to it for updates, in the indexer's primary key order.
+   */
+  vetoes(): Query<PoolVeto[]> {
+    const poolId = this.id.toString()
+    return this._query(['vetoes', poolId], () =>
+      combineLatest([
+        this._root._queryData<PoolAuthorizationSenderRow[]>('poolAuthorizationSenders', { poolId }),
+        this.roles({ includeRevoked: true, includeStale: true }),
+      ]).pipe(map(([rows, roles]) => toPoolVetoes(rows, roles)))
+    )
   }
 
   /**
@@ -542,7 +772,7 @@ export class Pool extends Entity {
   isBalanceSheetManager(centrifugeId: CentrifugeId, address: HexString) {
     const addr = address.toLowerCase()
     return this._query(['isBalanceSheetManager', centrifugeId, this.id.toString(), addr], () => {
-      return this.balanceSheetManagers().pipe(
+      return this.spokeManagers().pipe(
         map((managers) => {
           return managers.some((manager) => manager.centrifugeId === centrifugeId && manager.address === addr)
         })
@@ -659,7 +889,9 @@ export class Pool extends Entity {
 
   /**
    * Every network of the pool with what its `isActive` read answered: `unreadable` when the read
-   * failed or took over 5 s, which is not the same as `inactive`.
+   * failed or took over 5 s, which is not the same as `inactive`. A network that deploys neither
+   * v3.2 nor the pool's version cannot hold the pool: it is `inactive` and is not read. Every network
+   * is read when the pool's version does not answer in 5 s.
    * @internal
    */
   _networkReadings() {
@@ -672,17 +904,26 @@ export class Pool extends Entity {
           switchMap((networks) => {
             if (networks.length === 0) return of([])
 
-            return combineLatest(
-              networks.map((network) =>
-                network.isActive().pipe(
-                  // Because this is fetching from multiple networks and we're waiting on all of them before returning a value,
-                  // we want a timeout in case one of the endpoints is too slow
-                  timeout({ first: 5000 }),
-                  map((isActive): NetworkReadingState => (isActive ? 'active' : 'inactive')),
-                  catchError(() => of<NetworkReadingState>('unreadable'))
+            return defer(() => chainsThatCanHold(this._root, this)).pipe(
+              timeout({ first: 5000 }),
+              catchError(() => of(() => true)),
+              switchMap((canHoldPool) =>
+                combineLatest(
+                  networks.map((network) =>
+                    canHoldPool(network.centrifugeId)
+                      ? network.isActive().pipe(
+                          // Because this is fetching from multiple networks and we're waiting on all of them before returning a value,
+                          // we want a timeout in case one of the endpoints is too slow
+                          timeout({ first: 5000 }),
+                          map((isActive): NetworkReadingState => (isActive ? 'active' : 'inactive')),
+                          catchError(() => of<NetworkReadingState>('unreadable'))
+                        )
+                      : of<NetworkReadingState>('inactive')
+                  )
                 )
-              )
-            ).pipe(map((states) => networks.map((network, index) => ({ network, state: states[index]! }))))
+              ),
+              map((states) => networks.map((network, index) => ({ network, state: states[index]! })))
+            )
           })
         )
     )
@@ -3010,7 +3251,8 @@ export class Pool extends Entity {
       const messages = migrationOperationMessages(
         self.id,
         operation,
-        await migrationRelayTargets(ctx.publicClient, self.id, operation, self._root.config.environment)
+        await migrationRelayTargets(ctx.publicClient, self.id, operation, self._root.config.environment),
+        await migrationPricedScIds(self._root, ctx.publicClient, self.id, operation)
       )
       if (!ctx.isBatching && !ctx.isBuilding) {
         // The relays' fee is part of the value the gateway checks, so the call is simulated with it.
@@ -3084,7 +3326,8 @@ export class Pool extends Entity {
           const messages = migrationOperationMessages(
             self.id,
             operation,
-            await migrationRelayTargets(ctx.publicClient, self.id, operation, environment)
+            await migrationRelayTargets(ctx.publicClient, self.id, operation, environment),
+            await migrationPricedScIds(self._root, ctx.publicClient, self.id, operation)
           )
           const value = await valueWithMessageFees(
             ctx,
@@ -3230,8 +3473,9 @@ export class Pool extends Entity {
    * are the phases the chains read now, every armed spoke reads the phase a hub step waits on, the spoke stands
    * at the hub's current freeze generation with no Abort relayed at it before an offboard, no chain the entry
    * touches is locked, no earlier entry is still to be signed on a chain it sends toward, and the entry before
-   * it landed. Each row names what it read, where and at which block. A failing row refuses the signature
-   * before anything is simulated; `stale` marks a guard the pool moved past, which calls for a new plan.
+   * it landed. A freeze, offboard or spoke onboard also reads who holds the pool's share tokens and vaults on the
+   * spoke's v3.3 SpokeRegistry, which `SendStep` does not check. Each row names what it read, where and at which block. A failing row refuses the signature
+   * before anything is simulated; `stale` marks a guard only a new plan clears.
    */
   migrationGuards(plan: MigrationPlan, index: number, options: MigrationGuardsOptions = {}): Query<GuardRow[]> {
     const fingerprint = keccak256(
@@ -3401,6 +3645,26 @@ export class Pool extends Entity {
   }
 
   /**
+   * The pool's OnchainPM script runs on every network, newest first, read from the indexer. Top-level runs only: a
+   * callback run belongs to the script that called it and is not listed. Runs of one block time keep the indexer's
+   * key order (network as text, transaction hash, log index, all descending), not their order in the block, so the
+   * order is stable between reads. A run made moments ago is missing until the indexer has processed it.
+   * @param options.limit The most runs to return, 1 to 1000; 1000 when left out.
+   * @returns A query: await it for the runs or subscribe to it for updates. Empty when the pool has none.
+   * @throws {RangeError} Synchronously, when `limit` is not a whole number from 1 to 1000.
+   */
+  onchainPMExecutions(options: { limit?: number } = {}): Query<OnchainPMExecution[]> {
+    const limit = onchainPMExecutionsLimit(options.limit)
+    return this._query(['onchainPMExecutions', limit], () =>
+      this._root._queryData<OnchainPmExecutionRow[], OnchainPMExecution[]>(
+        'onchainPmExecutions',
+        { poolId: this.id.toString(), limit },
+        toOnchainPMExecutions
+      )
+    )
+  }
+
+  /**
    * Query cross-chain messages (indexer-side: `CrosschainPayload`) for this
    * pool. Without a filter, returns the most recent batch across all routes
    * and statuses; `filter.status` is the common case (e.g. `'InTransit'` for
@@ -3534,34 +3798,55 @@ export class Pool extends Entity {
    * `crosschainInProgress` flags a grant/revoke that was triggered on the hub
    * but has not yet been confirmed on the spoke (`null` once settled).
    *
-   * Unlike `balanceSheetManagers()` — which only returns the confirmed set, and
+   * Unlike `spokeManagers()` — which only returns the confirmed set, and
    * is what actual authorization checks (`isBalanceSheetManager()`) rely on —
    * this also surfaces managers still in transit, for display purposes.
    */
-  balanceSheetManagerStatus(): Query<BalanceSheetManagerStatus[]> {
-    return this._query(['balanceSheetManagerStatus', this.id.toString()], () => {
-      return combineLatest([this._managers(), this._root.protocolContext(this.id)]).pipe(
-        map(([managers, { asyncRequestManager, syncManager }]) => {
-          return managers
+  spokeManagerStatus(): Query<SpokeManagerStatus[]> {
+    return this._query(['spokeManagerStatus', this.id.toString()], () =>
+      this._typedSpokeManagers().pipe(
+        map((managers) =>
+          managers
             .filter((manager) => manager.isBalancesheetManager || manager.crosschainInProgress != null)
-            .map((manager) => {
-              let type: BalanceSheetManagerStatus['type'] = 'Custom'
-              if (manager.address.toLowerCase() === asyncRequestManager.toLowerCase()) {
-                type = 'AsyncRequestManager'
-              } else if (manager.address.toLowerCase() === syncManager.toLowerCase()) {
-                type = 'SyncManager'
-              }
-
-              return {
-                address: manager.address,
-                centrifugeId: manager.centrifugeId,
-                type,
-                isBalancesheetManager: manager.isBalancesheetManager,
-                crosschainInProgress: manager.crosschainInProgress as ManagerProgress,
-              }
-            })
-        })
+            .map((manager) => ({
+              address: manager.address,
+              centrifugeId: manager.centrifugeId,
+              type: manager.type,
+              isBalancesheetManager: manager.isBalancesheetManager,
+              crosschainInProgress: manager.crosschainInProgress,
+            }))
+        )
       )
-    })
+    )
+  }
+
+  /** @deprecated Renamed to {@link spokeManagerStatus}. */
+  balanceSheetManagerStatus(): Query<SpokeManagerStatus[]> {
+    return this.spokeManagerStatus()
+  }
+
+  /**
+   * Every manager row with its protocol type. A row is compared with the protocol context of its own
+   * chain, since a spoke's contract addresses need not match the hub's.
+   * @internal
+   */
+  _typedSpokeManagers() {
+    return this._managers().pipe(
+      switchMap((managers) => {
+        const chains = [...new Set(managers.map((manager) => manager.centrifugeId))]
+        if (chains.length === 0) return of([])
+        return combineLatest(
+          chains.map((centrifugeId) => this._root.protocolContext({ poolId: this.id, centrifugeId }))
+        ).pipe(
+          map((contexts) => {
+            const typesOf = new Map(chains.map((centrifugeId, i) => [centrifugeId, spokeManagerTypes(contexts[i]!)]))
+            return managers.map((manager) => ({
+              ...manager,
+              type: typesOf.get(manager.centrifugeId)?.get(manager.address) ?? ('Custom' as SpokeManagerType),
+            }))
+          })
+        )
+      })
+    )
   }
 }

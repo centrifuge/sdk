@@ -1,6 +1,8 @@
-import { encodeAbiParameters, keccak256 } from 'viem'
+import type { BridgeCircuitBreakerPayload } from '@centrifuge/protocol'
+import { decodeAbiParameters, encodeAbiParameters, keccak256 } from 'viem'
 import type { BridgeLimitReason } from '../errors.js'
 import type { HexString } from '../types/index.js'
+import type { Balance } from './BigInt.js'
 import type { CentrifugeId } from './types.js'
 
 /**
@@ -38,6 +40,26 @@ export type BridgeLimit =
       /** The hub's latest block time when the values were read; the window is judged against it. */
       readAt: Date
     }
+
+/**
+ * One cross-chain share transfer, as the hub's `BridgeCircuitBreaker` keys an
+ * authorization of it ({@link bridgeAuthorizationKey}).
+ */
+export interface BridgeTransfer {
+  /** The chain the shares leave from. */
+  originCentrifugeId: CentrifugeId
+  /** The chain the shares arrive on; never the origin. */
+  targetCentrifugeId: CentrifugeId
+  /**
+   * The transfer's owner as the Spoke forwards it: the signer of `crosschainTransferShares`. A valid address,
+   * checksummed or lower case.
+   */
+  sender: HexString
+  /** Who receives the shares on the target chain. A valid address, checksummed or lower case. */
+  receiver: HexString
+  /** Shares, in the pool's decimals; never zero. */
+  amount: Balance
+}
 
 /**
  * The breaker's state for one origin chain, as `CircuitBreakerGuard.tally`
@@ -133,4 +155,55 @@ export function bridgeAuthorizationKey(args: {
       ]
     )
   )
+}
+
+/**
+ * The `BridgeCircuitBreaker.fromHub` payload of an authorization or its
+ * cancellation, which the read of the authorization count encodes too.
+ * @internal
+ */
+export function bridgeTransferPayload(
+  kind: 'authorizeTransfer' | 'cancelTransferAuthorizations',
+  scId: HexString,
+  transfer: BridgeTransfer
+): BridgeCircuitBreakerPayload {
+  return {
+    kind,
+    scId,
+    originCentrifugeId: String(transfer.originCentrifugeId),
+    targetCentrifugeId: String(transfer.targetCentrifugeId),
+    sender: transfer.sender,
+    receiver: transfer.receiver,
+    amount: transfer.amount.toBigInt().toString(),
+  }
+}
+
+/**
+ * The {@link bridgeAuthorizationKey} of the transfer an encoded authorization
+ * payload names: the pool id `fromHub` receives with the payload's fields, as
+ * `BridgeCircuitBreaker._authKey` hashes them.
+ * @internal
+ */
+export function bridgeTransferKey(poolId: bigint, payload: HexString): HexString {
+  const [, scId, originCentrifugeId, targetCentrifugeId, sender, receiver, amount] = decodeAbiParameters(
+    [
+      { type: 'uint8' },
+      { type: 'bytes16' },
+      { type: 'uint16' },
+      { type: 'uint16' },
+      { type: 'bytes32' },
+      { type: 'bytes32' },
+      { type: 'uint128' },
+    ],
+    payload
+  )
+  return bridgeAuthorizationKey({
+    poolId,
+    scId,
+    originCentrifugeId,
+    targetCentrifugeId,
+    sender,
+    receiver,
+    amount,
+  })
 }

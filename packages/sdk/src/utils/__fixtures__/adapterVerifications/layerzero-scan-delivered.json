@@ -1,0 +1,182 @@
+{
+  "data": [
+    {
+      "pathway": {
+        "srcEid": 30101,
+        "dstEid": 30102,
+        "nonce": 1146,
+        "sender": {
+          "address": "0xd517bc7ba17271a8d87be7355b2523bf5c750295"
+        },
+        "receiver": {
+          "address": "0xd517bc7ba17271a8d87be7355b2523bf5c750295"
+        }
+      },
+      "guid": "0x7ab829f330b45de2e9c1cbc1c247d497e9285f62d615549ba8ea55a8498dbd68",
+      "status": {
+        "name": "DELIVERED",
+        "message": "Executor transaction confirmed"
+      },
+      "verification": {
+        "dvn": {
+          "dvns": {
+            "0x31f748a368a893bdb5abb67ec95f232507601a73": {
+              "txHash": "0x15b9f066041e030259d150832d327f8812fcd915084483edefea56409d085d31",
+              "blockNumber": 139329335,
+              "blockTimestamp": 1797265520,
+              "optional": true,
+              "status": "SUCCEEDED"
+            },
+            "0x439264fb87581a70bb6d7befd16b636521b0ad2d": {
+              "txHash": "0xcf2216bdf93c5a166be7f2578ab362b690c85b0157b0410b1106b59b38bc357f",
+              "blockNumber": 139329335,
+              "blockTimestamp": 1797265520,
+              "optional": true,
+              "status": "SUCCEEDED"
+            },
+            "0x534c6b3e6805e9287ff1d49c349d5f7a01b9b7f5": {
+              "txHash": "0xc3b22c56dfa6bd055be24534e7714ac257503bc18b7139abaca5f67204fa7b08",
+              "blockNumber": 139329334,
+              "blockTimestamp": 1797265520,
+              "optional": true,
+              "status": "SUCCEEDED"
+            },
+            "0xf0a5c5306adbfd4e3dfd5d4b148b451c411d3878": {
+              "txHash": "0x28fd7b6d81464832a3a13277ad1da0cb1fb0864eafa94dcd5bf7d8626d5c5148",
+              "blockNumber": 139329338,
+              "blockTimestamp": 1797265522,
+              "optional": false,
+              "status": "SUCCEEDED"
+            },
+            "0xfa9ba83c102283958b997adc8b44ed3a3cdb5dda": {
+              "txHash": "0x468e96739a937eac338e4120d192ca6bd3cb28cd42090d423ad9c4393fecd02f",
+              "blockNumber": 139329336,
+              "blockTimestamp": 1797265521,
+              "optional": false,
+              "status": "SUCCEEDED"
+            }
+          },
+          "status": "SUCCEEDED"
+        }
+      },
+      "config": {
+        "error": false,
+        "inboundConfig": {
+          "confirmations": 15,
+          "requiredDVNCount": 2,
+          "optionalDVNCount": 3,
+          "optionalDVNThreshold": 2,
+          "requiredDVNs": [
+            "0xf0a5c5306adbfd4e3dfd5d4b148b451c411d3878",
+            "0xfa9ba83c102283958b997adc8b44ed3a3cdb5dda"
+          ],
+          "requiredDVNNames": [
+            "Deutsche Telekom",
+            "Canary"
+          ],
+          "optionalDVNs": [
+            "0x31f748a368a893bdb5abb67ec95f232507601a73",
+            "0x439264fb87581a70bb6d7befd16b636521b0ad2d",
+            "0x534c6b3e6805e9287ff1d49c349d5f7a01b9b7f5"
+          ],
+          "optionalDVNNames": [
+            "Twinstake",
+            "P2P",
+            "Nansen"
+          ]
+        }
+      },
+      "created": "2026-12-14T16:22:23.000Z",
+      "updated": "2026-12-14T16:25:56.000Z"
+    },
+    {
+      "pathway": {
+        "srcEid": 30101,
+        "dstEid": 30106,
+        "nonce": 1213,
+        "sender": {
+          "address": "0xd517bc7ba17271a8d87be7355b2523bf5c750295"
+        },
+        "receiver": {
+          "address": "0xd517bc7ba17271a8d87be7355b2523bf5c750295"
+        }
+      },
+      "guid": "0x7af50ee4afe52f49247497d2b2049294ee83508aa546685b008231d39cd8689e",
+      "status": {
+        "name": "DELIVERED",
+        "message": "Executor transaction confirmed"
+      },
+      "verification": {
+        "dvn": {
+          "dvns": {
+            "0xa59ba433ac34d2927232918ef5b2eaafcf130ba5": {
+              "txHash": "0x4bd3c55490dd5de44e1acd8cb0e77e0cccda35ec39c2f3eeda386ca99aca9221",
+              "blockNumber": 103102270,
+              "blockTimestamp": 1797265521,
+              "optional": true,
+              "status": "SUCCEEDED"
+            },
+            "0xbe57e9e7d9eb16b92c6383792abe28d64a18c0f1": {
+              "txHash": "0xaa3f3daa41e3fb9f6b9dbee5531f4941dd5a16bb4984dd4dc306c9207224cb0e",
+              "blockNumber": 103102273,
+              "blockTimestamp": 1797265523,
+              "optional": false,
+              "status": "SUCCEEDED"
+            },
+            "0xc816afa2f1c4ab615fe735270d1831fa7d067d15": {
+              "txHash": "0x88c726e541698ba5cfe72ec965edae5e47a7182baa332d27a5580686f119e158",
+              "blockNumber": 103102270,
+              "blockTimestamp": 1797265521,
+              "optional": true,
+              "status": "SUCCEEDED"
+            },
+            "0xcc49e6fca014c77e1eb604351cc1e08c84511760": {
+              "txHash": "0x9489e135d765aba8deefdcf6f85aaea2fa45680c3928d08e2a5a928b9ac10906",
+              "blockNumber": 103102271,
+              "blockTimestamp": 1797265522,
+              "optional": false,
+              "status": "SUCCEEDED"
+            },
+            "0xe94ae34dfcc87a61836938641444080b98402c75": {
+              "txHash": "0xef993514a3b1cdfcfb922d6300deac86abe18fd3ee716c14fbe34f9963ddf65f",
+              "blockNumber": 103102270,
+              "blockTimestamp": 1797265521,
+              "optional": true,
+              "status": "SUCCEEDED"
+            }
+          },
+          "status": "SUCCEEDED"
+        }
+      },
+      "config": {
+        "error": false,
+        "inboundConfig": {
+          "confirmations": 15,
+          "requiredDVNCount": 2,
+          "optionalDVNCount": 3,
+          "optionalDVNThreshold": 2,
+          "requiredDVNs": [
+            "0xbe57e9e7d9eb16b92c6383792abe28d64a18c0f1",
+            "0xcc49e6fca014c77e1eb604351cc1e08c84511760"
+          ],
+          "requiredDVNNames": [
+            "Deutsche Telekom",
+            "Canary"
+          ],
+          "optionalDVNs": [
+            "0xa59ba433ac34d2927232918ef5b2eaafcf130ba5",
+            "0xc816afa2f1c4ab615fe735270d1831fa7d067d15",
+            "0xe94ae34dfcc87a61836938641444080b98402c75"
+          ],
+          "optionalDVNNames": [
+            "Twinstake",
+            "Nansen",
+            "P2P"
+          ]
+        }
+      },
+      "created": "2026-12-14T16:22:23.000Z",
+      "updated": "2026-12-14T16:26:04.000Z"
+    }
+  ]
+}

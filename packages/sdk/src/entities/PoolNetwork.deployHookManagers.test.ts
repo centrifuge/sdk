@@ -22,6 +22,7 @@ const REQUEST_MANAGER = '0x19f46d8130e610c6c0f0116ea40fb781defade93' as HexStrin
 const HOOK = '0x9999999999999999999999999999999999999999' as HexString
 const MANAGER_A = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as HexString
 const MANAGER_B = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' as HexString
+const GAS_SERVICE = '0xcccccccccccccccccccccccccccccccccccccccc' as HexString
 const HASH = `0x${'11'.repeat(32)}` as HexString
 const LZ_LIVE = { name: 'layerZero', isEnabled: true, crosschainInProgress: null }
 
@@ -55,6 +56,7 @@ function setup(
       if (functionName === 'manager') return true
       if (functionName === 'requestManager') return REQUEST_MANAGER
       if (functionName === 'policy') return zeroAddress
+      if (functionName === 'messageGas') return GAS_SERVICE
       if (functionName === 'messageOverallGasLimit') return 500_000n
       if (functionName === 'maxBatchGasLimit') return options.maxBatchGasLimit
       throw new Error(`unexpected read ${functionName}`)
