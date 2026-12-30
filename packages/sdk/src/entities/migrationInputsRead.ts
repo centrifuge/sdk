@@ -25,7 +25,21 @@ import {
   type MigrationSpokeCandidates,
   type MigrationSpokeInputs,
   type MigrationSpokeInventory,
+  GatewaySweeps,
 } from './MigrationInputs.js'
+import { MAINNET_GATEWAY_SWEEPS } from './gatewaySweepRecord.js'
+
+const gatewaySweeps = new WeakMap<Centrifuge, GatewaySweeps>()
+
+/** @internal */
+export function gatewaySweepsOf(root: Centrifuge): GatewaySweeps {
+  let sweeps = gatewaySweeps.get(root)
+  if (!sweeps) {
+    sweeps = new GatewaySweeps(root.config.environment === 'mainnet' ? MAINNET_GATEWAY_SWEEPS : [])
+    gatewaySweeps.set(root, sweeps)
+  }
+  return sweeps
+}
 
 /** @internal */
 export async function gatewayDeployedAt(
@@ -40,12 +54,29 @@ export async function gatewayDeployedAt(
 }
 
 /** The rows of one indexer read, refused by name when the answer is not a list. */
-async function listOf<T>(read: string, rows: Promise<T[]>): Promise<T[]> {
+async function listOf<T>(source: string, rows: Promise<T[]>): Promise<T[]> {
   const value: unknown = await rows
   if (!Array.isArray(value)) {
-    throw new MigrationInputsReadError(`spokeCandidates: ${read}`, 'the indexer answered something other than a list')
+    throw new MigrationInputsReadError(source, 'the indexer answered something other than a list')
   }
   return value as T[]
+}
+
+/** The vaults the indexer names on one spoke, fetched now rather than from the query cache. @internal */
+export async function freshVaultCandidates(
+  root: Centrifuge,
+  centrifugeId: CentrifugeId,
+  scIds: readonly ShareClassId[]
+): Promise<HexString[]> {
+  const perClass = await Promise.all(
+    scIds.map((scId) =>
+      listOf('freshVaultCandidates: allVaults', root._queryDataOnce<VaultRow[]>('allVaults', { tokenId: scId.raw }))
+    )
+  )
+  return perClass
+    .flat()
+    .filter((row) => row.centrifugeId === String(centrifugeId))
+    .map((row) => row.address.toLowerCase() as HexString)
 }
 
 /** @internal */
@@ -58,11 +89,11 @@ export async function spokeCandidates(
   const cid = String(centrifugeId)
   const [managers, merkle, perClass] = await Promise.all([
     listOf(
-      'poolManagers',
+      'spokeCandidates: poolManagers',
       firstValueFrom(root._queryData<PoolManagerRow[]>('poolManagers', { poolId: poolId.toString() }))
     ),
     listOf(
-      'merkleProofManagers',
+      'spokeCandidates: merkleProofManagers',
       firstValueFrom(
         root._queryData<MerkleProofManagerRow[]>('merkleProofManagers', {
           poolId: poolId.toString(),
@@ -74,17 +105,17 @@ export async function spokeCandidates(
       scIds.map(async (scId) => {
         const tokenId = scId.raw
         const [vaults, ramps, relayers, offramps] = await Promise.all([
-          listOf('allVaults', firstValueFrom(root._queryData<VaultRow[]>('allVaults', { tokenId }))),
+          listOf('spokeCandidates: allVaults', firstValueFrom(root._queryData<VaultRow[]>('allVaults', { tokenId }))),
           listOf(
-            'onOffRampManagers',
+            'spokeCandidates: onOffRampManagers',
             firstValueFrom(root._queryData<OnOffRampManagerRow[]>('onOffRampManagers', { tokenId, centrifugeId: cid }))
           ),
           listOf(
-            'onOffRampRelayers',
+            'spokeCandidates: onOffRampRelayers',
             firstValueFrom(root._queryData<OffRampRelayerRow[]>('onOffRampRelayers', { tokenId, centrifugeId: cid }))
           ),
           listOf(
-            'offRampAddresses',
+            'spokeCandidates: offRampAddresses',
             firstValueFrom(root._queryData<OffRampAddressRow[]>('offRampAddresses', { tokenId, centrifugeId: cid }))
           ),
         ])
@@ -148,7 +179,8 @@ async function spokeDerivation(
     ctx.contractAbis,
     centrifugeId,
     { ...options, migration: options.migration ?? migrationFacadeOf(centrifugeId, root.config.environment)?.address },
-    await gatewayDeployedAt(root, centrifugeId, v32.gateway)
+    await gatewayDeployedAt(root, centrifugeId, v32.gateway),
+    gatewaySweepsOf(root)
   )
 }
 
@@ -167,11 +199,11 @@ export async function restoredSpokeInventory(
   classCount: number,
   candidates: MigrationSpokeCandidates
 ): Promise<MigrationSpokeInventory> {
-  const inventory = await derivation.spokeInventory(poolId, classCount, candidates)
   const migration = derivation.options.migration
-  if (!migration) return inventory
+  if (!migration) return derivation.spokeInventory(poolId, classCount, candidates)
   const records = new MigrationRecords(derivation.reader, migration, poolId)
   const phase = await records.spokePhase()
+  const inventory = await derivation.spokeInventory(poolId, classCount, candidates, phase < SPOKE_PHASE.offboarded)
   if (phase < SPOKE_PHASE.frozen) return inventory
   return records.restoreOffboarded(derivation, inventory, phase)
 }
@@ -248,4 +280,25 @@ export async function deriveMigrationHubInputs(
   const inventory = await hub.hubInventory(poolId, hubManagerCandidates, [...spokeCentrifugeIds], classCount)
   const grants = spokes.flatMap(({ grants }) => grants)
   return { inventory, onboardHub: hub.onboardHubInput(inventory, grants, spokeCentrifugeIds.length === 0) }
+}
+
+/** @internal */
+export async function sweepGatewayOf(root: Centrifuge, centrifugeId: CentrifugeId, poolId: PoolId) {
+  const [ctx, v33, client] = await Promise.all([
+    firstValueFrom(root.protocolContext({ centrifugeId, protocolVersion: '3.2' })),
+    firstValueFrom(root.protocolContext({ centrifugeId, protocolVersion: '3.3' })),
+    firstValueFrom(root.getClient(centrifugeId)),
+  ])
+  const v32 = v32RefsOf(ctx)
+  const derivation = new MigrationInputsDerivation(
+    clientReader(client, await client.getBlockNumber()),
+    v32,
+    v33RefsOf(v33),
+    ctx.contractAbis,
+    centrifugeId,
+    {},
+    await gatewayDeployedAt(root, centrifugeId, v32.gateway),
+    gatewaySweepsOf(root)
+  )
+  return derivation.gatewayManagerSweep(poolId)
 }

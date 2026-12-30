@@ -1,5 +1,12 @@
-import { concatHex, parseAbi } from 'viem'
-import { addEstimateBuffer, batchKeyOf, MessageArgumentError, type ContractAbis } from '@centrifuge/protocol'
+import { concatHex, parseAbi, zeroAddress, type PublicClient } from 'viem'
+import {
+  ABIS_V3_3,
+  addEstimateBuffer,
+  batchKeyOf,
+  MessageArgumentError,
+  PROTOCOL_VERSION_V3_3,
+  type ContractAbis,
+} from '@centrifuge/protocol'
 import type { Client, HexString } from '../types/index.js'
 
 const ADAPTER_ESTIMATE_ABI = parseAbi([
@@ -42,6 +49,36 @@ function _assertBatchGasWithinLimit(batchGasLimit: bigint, maxBatchGasLimit: big
   if (batchGasLimit > maxBatchGasLimit) {
     throw new BatchGasLimitExceededError(batchGasLimit, maxBatchGasLimit, toCentrifugeId)
   }
+}
+
+export class GasServiceUnknownError extends Error {
+  constructor(
+    readonly gateway: HexString | undefined,
+    reason: string
+  ) {
+    super(`No GasService to price with: ${reason}`)
+    this.name = 'GasServiceUnknownError'
+  }
+}
+
+export async function resolveGasService(
+  publicClient: Pick<PublicClient, 'readContract'>,
+  ctx: { protocolVersion?: string; gateway?: HexString; gasService?: HexString }
+): Promise<HexString> {
+  if (ctx.protocolVersion === PROTOCOL_VERSION_V3_3) {
+    if (!ctx.gateway) throw new GasServiceUnknownError(undefined, 'the v3.3 context has no Gateway to read messageGas() from')
+    const gasService = await publicClient.readContract({
+      address: ctx.gateway,
+      abi: ABIS_V3_3.Gateway,
+      functionName: 'messageGas',
+    })
+    if (gasService === zeroAddress) {
+      throw new GasServiceUnknownError(ctx.gateway, `Gateway ${ctx.gateway} returned the zero address from messageGas()`)
+    }
+    return gasService
+  }
+  if (!ctx.gasService) throw new GasServiceUnknownError(ctx.gateway, 'the address book lists none for this v3.2 chain')
+  return ctx.gasService
 }
 
 export async function estimateBatchBridgeFee(params: {

@@ -779,7 +779,7 @@ describe('NAV reads: the routed entries, end to end', () => {
     const report = await pool.reports.sharePrices()
 
     expect(urls).to.deep.equal([
-      `${BASE_URL}/pools/${POOL_ID.toString()}/nav/prices?limit=1000&scId=${SC_ID.raw}`,
+      `${BASE_URL}/pools/${POOL_ID.toString()}/nav/prices?limit=1000&offset=0&scId=${SC_ID.raw}`,
     ])
     expect(report.map((item) => item.timestamp)).to.deep.equal([
       '2026-05-04T00:00:00.000Z',
@@ -827,6 +827,124 @@ describe('NAV reads: the routed entries, end to end', () => {
     expect(report[0]!.shareClasses[SC_ID.raw]!.yieldTtm).to.equal(undefined)
   })
 
+  it('reads the share prices report to its first snapshot, past the 1000-row page', async () => {
+    // One row per day on one network: 1000 rows newest first fill the first
+    // page, and the oldest day is only on the second.
+    const day = (n: number) => ({
+      tokenId: SC_ID.raw,
+      timestamp: new Date(Date.UTC(2026, 4, 5) - n * 86_400_000).toISOString(),
+      totalIssuance: '100000000',
+      tokenPrice: '1000000000000000000',
+      triggerChainId: '1',
+    })
+    const rows = Array.from({ length: 1001 }, (_, n) => day(n))
+    const { pool, urls } = restCentrifuge((url) => {
+      const query = new URL(url).searchParams
+      const offset = Number(query.get('offset'))
+      const limit = Number(query.get('limit'))
+      return json({ items: rows.slice(offset, offset + limit) })
+    })
+
+    const report = await pool.reports.sharePrices()
+
+    expect(urls).to.have.length(2)
+    expect(new URL(urls[1]!).searchParams.get('offset')).to.equal('1000')
+    expect(report).to.have.length(1001)
+    expect(report[0]!.timestamp).to.equal(day(1000).timestamp)
+  })
+
+  it('sends the report filter from and to as inclusive timestamp bounds', async () => {
+    const { pool, urls } = restCentrifuge(() => json({ items: [] }))
+    const from = Date.UTC(2026, 0, 1)
+    const to = Date.UTC(2026, 0, 31)
+
+    await pool.reports.sharePrices({ from, to })
+
+    const query = new URL(urls[0]!).searchParams
+    expect(query.get('from')).to.equal('2026-01-01T00:00:00.000Z')
+    expect(query.get('to')).to.equal('2026-01-31T00:00:00.000Z')
+  })
+
+  describe('share prices report paging', () => {
+    const row = (daysBack: number, triggerChainId: string, totalIssuance: string) => ({
+      tokenId: SC_ID.raw,
+      timestamp: new Date(Date.UTC(2026, 4, 5) - daysBack * 86_400_000).toISOString(),
+      totalIssuance,
+      tokenPrice: '1000000000000000000',
+      triggerChainId,
+    })
+    const paged = (rows: unknown[]) =>
+      restCentrifuge((url) => {
+        const query = new URL(url).searchParams
+        const offset = Number(query.get('offset'))
+        return json({ items: rows.slice(offset, offset + Number(query.get('limit'))) })
+      })
+
+    it('sums a day whose networks are split across two pages', async () => {
+      // 999 newer days fill the first page up to its last row, which is the
+      // oldest day's network 1; its network 8453 opens the second page.
+      const rows = [
+        ...Array.from({ length: 999 }, (_, n) => row(n, '1', '100000000')),
+        row(999, '1', '100000000'),
+        row(999, '8453', '200000000'),
+      ]
+      const { pool, urls } = paged(rows)
+
+      const report = await pool.reports.sharePrices()
+
+      expect(urls).to.have.length(2)
+      expect(report).to.have.length(1000)
+      expect(report[0]!.shareClasses[SC_ID.raw]!.totalIssuance.toBigInt()).to.equal(300000000n)
+    })
+
+    it('stops at the empty page after a series of exactly one full page', async () => {
+      const { pool, urls } = paged(Array.from({ length: 1000 }, (_, n) => row(n, '1', '100000000')))
+
+      const report = await pool.reports.sharePrices()
+
+      expect(urls.map((url) => new URL(url).searchParams.get('offset'))).to.deep.equal(['0', '1000'])
+      expect(report).to.have.length(1000)
+    })
+
+    it('reads one request and returns no days for a share class with no snapshots', async () => {
+      const { pool, urls } = paged([])
+
+      expect(await pool.reports.sharePrices()).to.deep.equal([])
+      expect(urls).to.have.length(1)
+    })
+
+    it('reads only the newest rows when a limit is given, even from a full page', async () => {
+      const { pool, urls } = paged(Array.from({ length: 2000 }, (_, n) => row(n, '1', '100000000')))
+
+      const report = await pool.reports.sharePrices({ limit: 30 })
+
+      expect(urls).to.have.length(1)
+      expect(new URL(urls[0]!).searchParams.get('limit')).to.equal('30')
+      expect(report).to.have.length(30)
+    })
+
+    it('refuses a from after to before sending a request', async () => {
+      const { pool, urls } = paged([])
+
+      const error = await failure(pool.reports.sharePrices({ from: Date.UTC(2026, 1, 1), to: Date.UTC(2026, 0, 1) }))
+
+      expect(String(error)).to.match(/from must not be after to/)
+      expect(urls).to.have.length(0)
+    })
+
+    it('keeps a one-share-class report apart from the whole-pool report', async () => {
+      const { pool, urls } = paged([])
+      ;(pool._shareClassIds as any).restore()
+      sinon.stub(pool, '_shareClassIds').returns(thenable([SC_ID, OTHER_SC_ID]) as any)
+
+      await pool.reports.sharePrices()
+      await pool.reports.sharePrices({ shareClassId: OTHER_SC_ID })
+
+      expect(urls).to.have.length(2)
+      expect(urls[1]).to.contain(`scId=${OTHER_SC_ID.raw}`)
+    })
+  })
+
   it('narrows to one share class when the report filter names one', async () => {
     const { pool, urls } = restCentrifuge(() => json({ items: [] }))
     ;(pool._shareClassIds as any).restore()
@@ -844,7 +962,7 @@ describe('NAV reads: the routed entries, end to end', () => {
 
     await pool.reports.sharePrices()
 
-    expect(urls[0]).to.equal(`${BASE_URL}/pools/${POOL_ID.toString()}/nav/prices?limit=1000`)
+    expect(urls[0]).to.equal(`${BASE_URL}/pools/${POOL_ID.toString()}/nav/prices?limit=1000&offset=0`)
   })
 
   it('refuses share class ids that do not all belong to one pool', async () => {

@@ -72,12 +72,34 @@ describe('OnOffRampManager query results', () => {
     return { centrifuge, manager: managers[0]!, queryIndexer }
   }
 
-  it('reads receivers through the backend offRampAddresses query', async () => {
+  it('reads receivers through the backend offRampAddresses query, disabled ones included', async () => {
     const { manager } = indexedSubject('offRampAddresses', [
-      { assetAddress, receiverAddress, asset: { id: assetId.toString() } },
+      { assetAddress, receiverAddress, isEnabled: true, asset: { id: assetId.toString() } },
+      { assetAddress, receiverAddress: otherRamp, isEnabled: false, asset: { id: assetId.toString() } },
     ])
 
-    expect(await firstValueFrom(manager.receivers())).to.deep.equal([{ assetAddress, receiverAddress, assetId }])
+    expect(await firstValueFrom(manager.receivers())).to.deep.equal([
+      { assetAddress, receiverAddress, isEnabled: true, assetId },
+      { assetAddress, receiverAddress: otherRamp, isEnabled: false, assetId },
+    ])
+  })
+
+  it('refuses a receiver served without isEnabled, so none reads as disabled by omission', async () => {
+    for (const isEnabled of [undefined, null]) {
+      const { manager } = indexedSubject('offRampAddresses', [
+        { assetAddress, receiverAddress, isEnabled, asset: { id: assetId.toString() } },
+      ])
+
+      let error: unknown
+      try {
+        await firstValueFrom(manager.receivers())
+      } catch (caught) {
+        error = caught
+      }
+      expect(error, String(isEnabled)).to.be.instanceOf(Error)
+      expect((error as Error).message).to.include('without a boolean isEnabled')
+      sinon.restore()
+    }
   })
 
   it('preserves enabled and disabled relayers', async () => {

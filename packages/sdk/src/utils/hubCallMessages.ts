@@ -168,13 +168,15 @@ function vaultUpdateKind(kind: number): VaultUpdateKind {
 }
 
 /**
- * A `Hub.managerCall` is one `ManagerCallFromHub` message to its destination, with the extra gas it carries. A call to
- * the pool's `BatchRequestManager` on the hub is read by its payload: an approval, issue or revoke sends a
+ * A `Hub.managerCall` is one `ManagerCallFromHub` message to its destination, with the extra gas it carries, unless
+ * the destination is the hub chain: there the dispatcher calls the Envoy in the same transaction and sends nothing. A
+ * call to the pool's `BatchRequestManager` on the hub is read by its payload: an approval, issue or revoke sends a
  * `RequestCallback` to the chain of the asset it names, and a redeem approval sends nothing.
  */
 function managerCallMessages(args: readonly any[], scope: HubCallScope): HubCallMessages {
   const [, centrifugeId, , payload, extraGasLimit] = args
   if (callsBatchRequestManager(args, scope)) return batchRequestManagerMessages(payload, scope)
+  if (centrifugeId === scope.poolId.centrifugeId) return {}
   return to(centrifugeId, {
     ...messageV3_3(MessageTypeV3_3.ManagerCallFromHub, scope.poolId),
     ...(extraGasLimit > 0n ? { extraGasLimit } : {}),

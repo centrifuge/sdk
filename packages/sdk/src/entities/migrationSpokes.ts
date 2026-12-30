@@ -83,7 +83,15 @@ export async function migrationSpokeCandidates(
   return { spokes, hubRecordError: record.error }
 }
 
-async function chainsThatCanHold(root: Centrifuge, pool: Pool): Promise<(centrifugeId: CentrifugeId) => boolean> {
+/**
+ * Which chains can hold the pool: those whose registry deploys v3.2 or the pool's version. Every chain
+ * when the pool's version or the address book cannot be read.
+ * @internal
+ */
+export async function chainsThatCanHold(
+  root: Centrifuge,
+  pool: Pool
+): Promise<(centrifugeId: CentrifugeId) => boolean> {
   const everyChain = () => true
   const [version, book] = await Promise.all([
     firstValueFrom(root.protocolContext(pool.id)).then(

@@ -139,6 +139,7 @@ function snapshot(over: Partial<GuardSnapshot> = {}): GuardSnapshot {
     spokes: { [HUB]: spoke({ phase: 'none' }), [SPOKE]: spoke() },
     rampIdsPending: {},
     unindexedRelays: {},
+    registry: { state: 'read', tokens: [], vaults: [], missing: { vaults: [], scIds: [] } },
     ...over,
   }
 }
@@ -274,6 +275,7 @@ describe('guardRows', () => {
       'phases',
       'lock',
       'lock',
+      'registry',
     ])
     expect(find(rows, 'freeze')[0]).to.include({ centrifugeId: SPOKE, source: 'chain', block: 200n })
     expect(find(rows, 'abort')[0]).to.include({ source: 'idx' })

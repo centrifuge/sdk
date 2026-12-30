@@ -13,6 +13,8 @@ import sinon from 'sinon'
 import { zeroAddress } from 'viem'
 import { Centrifuge } from '../Centrifuge.js'
 import type { HexString } from '../types/index.js'
+import type { MessageV3_3 } from '../types/transaction.js'
+import { BatchGasLimitExceededError } from '../utils/gas.js'
 import { PoolId, ShareClassId, type CentrifugeId } from '../utils/types.js'
 import {
   migratedPlan,
@@ -50,6 +52,12 @@ const OPERATOR = addr(0x0e)
 const sc1 = ShareClassId.from(POOL, 1)
 
 type World = {
+  /** The most messages one quoted batch may carry before the estimate refuses it over `maxBatchGasLimit`. */
+  batchMessageLimit?: number
+  /** Every single-message quote is refused over `maxBatchGasLimit`. */
+  quoteOverLimit?: boolean
+  /** The classes with a computed hub price; every class when absent. */
+  pricedScIds?: string[]
   hubPhase: HubPhaseName
   spokePhase: Record<number, SpokePhaseName>
   armed: Record<number, boolean>
@@ -119,12 +127,16 @@ const emptyOnboard = (): OnboardSpokeInput => ({
 
 const okSim = (): PlanSimulation => ({ ok: true, revert: '0x', gasUsed: 100_000n, batches: [] })
 
-function driver(world: World): MigrationPlanDriver & { simulated: PlanCall[]; quoted: MessageTypeV3_3[] } {
+function driver(
+  world: World
+): MigrationPlanDriver & { simulated: PlanCall[]; quoted: MessageTypeV3_3[]; batches: MessageV3_3[][] } {
   const simulated: PlanCall[] = []
   const quoted: MessageTypeV3_3[] = []
+  const batches: MessageV3_3[][] = []
   return {
     simulated,
     quoted,
+    batches,
     hubPhase: async () => world.hubPhase,
     spokePhase: async (cid) => world.spokePhase[cid] ?? 'none',
     spokeArmed: async (cid) => world.armed[cid] ?? false,
@@ -156,9 +168,17 @@ function driver(world: World): MigrationPlanDriver & { simulated: PlanCall[]; qu
     },
     ceiling: async (cid) => world.ceiling?.(cid) ?? batchCeiling(cid, 10_000_000n, 0n, 0n, 0n),
     quote: async (_on, destinations, message) => {
+      if (world.quoteOverLimit) throw new BatchGasLimitExceededError(2n, 1n, destinations[0]!)
       quoted.push(message)
       return BigInt(destinations.length) * 1_000n
     },
+    quoteBatch: async (_on, destination, messages) => {
+      if (world.batchMessageLimit !== undefined && messages.length > world.batchMessageLimit)
+        throw new BatchGasLimitExceededError(BigInt(messages.length), BigInt(world.batchMessageLimit), destination)
+      batches.push(messages)
+      return messages.reduce((fee, message) => fee + 1_000n + (message.extraGasLimit ?? 0n) / 1_000n, 0n)
+    },
+    pricedClasses: async (scIds) => (world.pricedScIds ? scIds.filter((id) => world.pricedScIds!.includes(id)) : [...scIds]),
     hubTransactionGasLimit: async () => world.hubTransactionGasLimit ?? 30_000_000n,
     build: (operation) => ({
       to: MIGRATION,
@@ -743,6 +763,111 @@ describe('MigrationPlanner', () => {
     expect(parts[1]!.registerVaults).to.have.length(1)
     expect(parts[2]).to.include({ finalize: true, seedEscrow: true, totalRegistered: '1' })
     expect(result.bundles.map((bundle) => bundle.entries)).to.deep.equal([[0, 1], [2]])
+  })
+
+  it('prices each onboard slice as the whole batch it sends with its budgets, so a ramp slice is not quoted as one bare relay', async () => {
+    const onboard: OnboardSpokeInput = {
+      ...emptyOnboard(),
+      ramps: [{ scId: sc1.raw, instance: addr(0xe1), v32Instance: addr(0xe2), extraGasLimit: '0', rampAssets: [] }],
+      totalRamps: '1',
+    }
+    const { result, d } = await plan({
+      hubPhase: 'hubOnboarded',
+      spokePhase: { [SPOKE]: 'offboarded' },
+      armed: { [SPOKE]: true },
+      installed: { '1->2': true, '2->1': true },
+      freezeGeneration: {},
+      frozenGeneration: {},
+      parks: {},
+      onboard,
+    })
+    const rampSlice = result.entries.find((entry) => (entry.operation as any).args.input.ramps.length === 1)!
+    const sent = d.batches.find((batch) => batch.some((m) => m.extraGasLimit === 1_470_000n))!
+    expect(sent.map((m) => m.type)).to.include.members([
+      MessageTypeV3_3.ManagerCallFromHub,
+      MessageTypeV3_3.UpdateManager,
+    ])
+    expect(rampSlice.value).to.equal(sent.reduce((fee, m) => fee + 1_000n + (m.extraGasLimit ?? 0n) / 1_000n, 0n))
+    expect(rampSlice.value > 1_000n).to.equal(true)
+    expect(d.quoted).to.not.include(MessageTypeV3_3.ManagerCallFromHub)
+  })
+
+  it('halves an onboard window whose quoted batch is over the batch gas limit instead of failing the plan', async () => {
+    const vault = (n: number) => ({ scId: sc1.raw, assetId: String(n), factory: addr(0xf0), vault: addr(0xd0 + n), link: false })
+    const onboard: OnboardSpokeInput = {
+      ...emptyOnboard(),
+      registerVaults: [vault(1), vault(2), vault(3), vault(4)],
+      totalRegistered: '4',
+    }
+    const { result, d } = await plan({
+      batchMessageLimit: 3,
+      hubPhase: 'hubOnboarded',
+      spokePhase: { [SPOKE]: 'offboarded' },
+      armed: { [SPOKE]: true },
+      installed: { '1->2': true, '2->1': true },
+      freezeGeneration: {},
+      frozenGeneration: {},
+      parks: {},
+      onboard,
+    })
+    expect(result.stops).to.deep.equal([])
+    const registered = result.entries.map((entry) => (entry.operation as any).args.input.registerVaults.length)
+    expect(registered.filter((n: number) => n > 0)).to.deep.equal([2, 2])
+    expect(d.batches.every((batch) => batch.length <= 3)).to.equal(true)
+  })
+
+  it('stops the spoke with the reason when even a one-item onboard slice is over the batch gas limit', async () => {
+    const onboard: OnboardSpokeInput = {
+      ...emptyOnboard(),
+      ramps: [{ scId: sc1.raw, instance: addr(0xe1), v32Instance: addr(0xe2), extraGasLimit: '0', rampAssets: [] }],
+      totalRamps: '1',
+    }
+    const { result } = await plan({
+      batchMessageLimit: 2,
+      hubPhase: 'hubOnboarded',
+      spokePhase: { [SPOKE]: 'offboarded' },
+      armed: { [SPOKE]: true },
+      installed: { '1->2': true, '2->1': true },
+      freezeGeneration: {},
+      frozenGeneration: {},
+      parks: {},
+      onboard,
+    })
+    expect(result.stops).to.have.length(1)
+    expect(result.stops[0]).to.include({ centrifugeId: SPOKE, hub: false })
+    expect(result.stops[0]!.reason).to.include('exceeds limit 2')
+  })
+
+  it('stops the hub, not a spoke, when a hub step is over the batch gas limit', async () => {
+    const { result } = await plan({
+      quoteOverLimit: true,
+      hubPhase: 'armed',
+      spokePhase: {},
+      armed: {},
+      installed: { '1->2': true, '2->1': true },
+      freezeGeneration: {},
+      frozenGeneration: {},
+      parks: {},
+    })
+    expect(result.entries).to.deep.equal([])
+    expect(result.stops).to.have.length(1)
+    expect(result.stops[0]).to.include({ label: 'relayArm', centrifugeId: HUB, hub: true })
+  })
+
+  it('counts a share price notify only for the classes whose hub price was computed', async () => {
+    const { d } = await plan({
+      pricedScIds: [],
+      hubPhase: 'hubOnboarded',
+      spokePhase: { [SPOKE]: 'offboarded' },
+      armed: { [SPOKE]: true },
+      installed: { '1->2': true, '2->1': true },
+      freezeGeneration: {},
+      frozenGeneration: {},
+      parks: {},
+      onboard: { ...emptyOnboard(), scIds: [sc1.raw], totalTokens: '1' },
+    })
+    expect(d.batches.length > 0).to.equal(true)
+    expect(d.batches.flat().some((m) => m.type === MessageTypeV3_3.NotifyPricePoolPerShare)).to.equal(false)
   })
 
   it('flags a manual delivery on any destination over its own small block, not only the largest batch', async () => {

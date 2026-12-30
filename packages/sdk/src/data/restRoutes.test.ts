@@ -106,7 +106,7 @@ describe('rest routes', () => {
       // consumes no catalogue entry in either mode: `Pool.adapters()` and
       // `Centrifuge.adapters()`/`globalAdapters()` are `MultiAdapter` contract
       // reads, and `isPoolManager()` / `isBalanceSheetManager()` /
-      // `balanceSheetManagers()` / `balanceSheetManagerStatus()` are
+      // `spokeManagers()` / `spokeManagerStatus()` are
       // entity-side filters over `poolManagers` itself.
       'poolManagers',
       'pools',
@@ -256,20 +256,20 @@ describe('rest routes', () => {
     const scId = ShareClassId.from(poolId, 1)
     const other = ShareClassId.from(poolId, 2)
 
-    expect(REST_ROUTES.sharePricesReport!.path({ tokenIds: [scId.raw], limit: 1000 })).to.equal(
-      `pools/${poolId.raw}/nav/prices?limit=1000&scId=${scId.raw}`
+    expect(REST_ROUTES.sharePricesReport!.path({ tokenIds: [scId.raw], limit: 1000, offset: 0 })).to.equal(
+      `pools/${poolId.raw}/nav/prices?limit=1000&offset=0&scId=${scId.raw}`
     )
     expect(
       REST_ROUTES.shareYieldsReport!.path({ tokenIds: [scId.raw], yieldFields: [], limit: 1000 })
     ).to.equal(`pools/${poolId.raw}/nav/yields?limit=1000&scId=${scId.raw}`)
     // Two share classes of the same pool: the whole pool, no `scId`.
     expect(
-      REST_ROUTES.sharePricesReport!.path({ tokenIds: [scId.raw, other.raw], limit: 1000 })
-    ).to.equal(`pools/${poolId.raw}/nav/prices?limit=1000`)
+      REST_ROUTES.sharePricesReport!.path({ tokenIds: [scId.raw, other.raw], limit: 1000, offset: 0 })
+    ).to.equal(`pools/${poolId.raw}/nav/prices?limit=1000&offset=0`)
     // Two pools: refused rather than silently dropping one pool's rows.
     const foreign = ShareClassId.from(new PoolId('562949953421319'), 1)
     expect(() =>
-      REST_ROUTES.sharePricesReport!.path({ tokenIds: [scId.raw, foreign.raw], limit: 1000 })
+      REST_ROUTES.sharePricesReport!.path({ tokenIds: [scId.raw, foreign.raw], limit: 1000, offset: 0 })
     ).to.throw(/more than one pool/)
   })
 })

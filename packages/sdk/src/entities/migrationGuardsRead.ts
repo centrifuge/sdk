@@ -1,25 +1,39 @@
 import {
   HUB_PHASE,
+  ProtocolVersionResolutionError,
   resolveMigrationChain,
   SPOKE_PHASE,
+  UnsupportedForProtocolVersionError,
   type HubPhaseName,
   type SpokePhaseName,
 } from '@centrifuge/protocol'
 import { firstValueFrom } from 'rxjs'
-import { type Abi, type PublicClient } from 'viem'
-import type { Centrifuge } from '../Centrifuge.js'
+import { zeroAddress, type Abi, type PublicClient } from 'viem'
+import type { Centrifuge, SdkProtocolContext } from '../Centrifuge.js'
 import type { HexString } from '../types/index.js'
 import type { CentrifugeId } from '../utils/types.js'
 import {
   entryLanding,
   guardRows,
+  namedOnSpoke,
+  readsRegistry,
+  type GuardRegistrySnapshot,
   type GuardRow,
   type GuardSnapshot,
   type GuardSpokeSnapshot,
 } from './MigrationGuards.js'
-import { deriveMigrationSpokeInputs } from './migrationInputsRead.js'
+import {
+  clientReader,
+  MigrationInputsDerivation,
+  MigrationInputsReadError,
+  unique,
+  v32RefsOf,
+  type V33Refs,
+} from './MigrationInputs.js'
+import { deriveMigrationSpokeInputs, freshVaultCandidates } from './migrationInputsRead.js'
 import type { MigrationPlan } from './MigrationPlan.js'
 import { rampRegistrationsOf, unindexedRelaysOf } from './migrationPlanRead.js'
+import { readV33Registrations, v33TokenHolder, v33VaultHolder } from './MigrationPreCheck.js'
 import type { Pool } from './Pool.js'
 import type { PoolMigration } from './PoolMigration.js'
 
@@ -52,6 +66,90 @@ async function facadeReads(
     allowFailure: false,
   })) as unknown[]
   return results
+}
+
+// Listing vaults derives no onboard input, so the v3.3 addresses are never read.
+const NO_V33_REFS: V33Refs = {
+  asyncRequestManager: zeroAddress,
+  syncManager: zeroAddress,
+  asyncVaultFactory: zeroAddress,
+  syncDepositVaultFactory: zeroAddress,
+  onOffRampFactory: zeroAddress,
+}
+
+async function v33SpokeRegistryOf(root: Centrifuge, centrifugeId: CentrifugeId): Promise<HexString | null> {
+  try {
+    const ctx = await firstValueFrom(root.protocolContext({ centrifugeId, protocolVersion: '3.3' }))
+    const registry = (ctx as unknown as { spokeRegistry?: HexString }).spokeRegistry
+    return registry && registry !== zeroAddress ? registry : null
+  } catch (error) {
+    if (error instanceof ProtocolVersionResolutionError || error instanceof UnsupportedForProtocolVersionError)
+      return null
+    throw error
+  }
+}
+
+const lower = (hex: string) => hex.toLowerCase()
+
+type ChainAt = { client: PublicClient; block: bigint }
+
+/**
+ * Reads who holds the pool's share tokens and vaults on one spoke's v3.3 SpokeRegistry, without the spoke inventory
+ * and its Gateway log sweep. A failure is an answer of its own, never an empty list.
+ */
+async function readGuardRegistry(
+  root: Centrifuge,
+  pool: Pool,
+  centrifugeId: CentrifugeId,
+  hub: ChainAt & { ctx: SdkProtocolContext },
+  spoke: ChainAt,
+  named: ReturnType<typeof namedOnSpoke>
+): Promise<GuardRegistrySnapshot> {
+  let step = 'registry resolution'
+  try {
+    const registry = await v33SpokeRegistryOf(root, centrifugeId)
+    if (!registry) return { state: 'noRegistry' }
+    const derivation = (at: ChainAt, ctx: SdkProtocolContext, cid: CentrifugeId) =>
+      new MigrationInputsDerivation(
+        clientReader(at.client, at.block),
+        v32RefsOf(ctx),
+        NO_V33_REFS,
+        ctx.contractAbis,
+        cid
+      )
+    step = 'classes'
+    const ctx = await firstValueFrom(root.protocolContext({ poolId: pool.id, centrifugeId }))
+    const local = derivation(spoke, ctx, centrifugeId)
+    const classCount = await derivation(hub, hub.ctx, pool.centrifugeId).hubShareClassCount(pool.id)
+    const { scIds, tokens } = await local.spokeClasses(pool.id, classCount)
+    step = 'vault list'
+    const [candidates, linked] = await Promise.all([
+      freshVaultCandidates(root, centrifugeId, scIds),
+      local.linkedVaultsOnChain(pool.id, scIds),
+    ])
+    step = 'vaults'
+    const { vaults } = await local.liveVaults(pool.id, unique([...candidates, ...linked, ...named.vaults]))
+    step = 'registry reads'
+    const answers = await readV33Registrations(
+      (calls) => local.reader.read(calls),
+      registry,
+      tokens,
+      vaults.map((vault) => vault.vault)
+    )
+    const listed = new Set([...vaults.map(({ vault }) => vault), ...scIds.map((scId) => scId.raw)].map(lower))
+    const unlisted = (ids: readonly HexString[]) => unique(ids).filter((id) => !listed.has(lower(id)))
+    return {
+      state: 'read',
+      missing: { vaults: unlisted(named.vaults), scIds: unlisted(named.scIds) },
+      tokens: tokens.map((token, i) => ({ scId: scIds[i]!, token, holder: v33TokenHolder(answers.tokens[i]!) })),
+      vaults: vaults.map(({ vault, scId }, i) => ({ vault, scId, holder: v33VaultHolder(answers.vaults[i]!) })),
+    }
+  } catch (error) {
+    // An RPC error's message can carry the endpoint URL and its key.
+    const cause =
+      error instanceof MigrationInputsReadError ? error.message : error instanceof Error ? error.name : 'unknown error'
+    return { state: 'failed', reason: `the ${step} step failed: ${cause}` }
+  }
 }
 
 /** @internal */
@@ -140,6 +238,23 @@ export async function readGuardSnapshot(
     const reason = await unindexedRelaysOf(root, pool.id, migration, entry.concerns, hubClient)
     if (reason) unindexedRelays[entry.concerns] = reason
   }
+  const concernedSpoke = spokes[entry.concerns]!
+  const registry = readsRegistry(entry.operation?.name)
+    ? await readGuardRegistry(
+        root,
+        pool,
+        entry.concerns,
+        { client: hubClient, block: hubBlock, ctx: ctx32 },
+        {
+          client:
+            entry.concerns === hub
+              ? hubClient
+              : ((await firstValueFrom(root.getClient(entry.concerns))) as PublicClient),
+          block: concernedSpoke.block,
+        },
+        namedOnSpoke(plan, entry.concerns)
+      )
+    : null
   return {
     hubPhase: hubPhaseName(Number(hubPhase)),
     hubLocked: Boolean(hubLocked),
@@ -151,6 +266,7 @@ export async function readGuardSnapshot(
     spokes,
     rampIdsPending,
     unindexedRelays,
+    registry,
   }
 }
 

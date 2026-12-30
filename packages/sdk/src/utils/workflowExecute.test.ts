@@ -2,8 +2,20 @@ import { SimpleMerkleTree } from '@openzeppelin/merkle-tree'
 import { expect } from 'chai'
 import { of } from 'rxjs'
 import sinon from 'sinon'
-import { ContractFunctionRevertedError, decodeAbiParameters, encodeErrorResult, toFunctionSelector } from 'viem'
-import { ABIS_V3_2, ABIS_V3_2 as ABI } from '@centrifuge/protocol'
+import {
+  ContractFunctionRevertedError,
+  decodeAbiParameters,
+  encodeErrorResult,
+  toFunctionSelector,
+  zeroAddress,
+} from 'viem'
+import {
+  ABIS_V3_2,
+  ABIS_V3_2 as ABI,
+  ABIS_V3_3,
+  PROTOCOL_VERSION_V3_2,
+  PROTOCOL_VERSION_V3_3,
+} from '@centrifuge/protocol'
 import { Centrifuge } from '../Centrifuge.js'
 import { Pool } from '../entities/Pool.js'
 import { PoolNetwork } from '../entities/PoolNetwork.js'
@@ -538,6 +550,131 @@ describe('utils/workflowExecute', () => {
       const hashes = await computeWorkflowGroupScriptHashes({ centrifuge, network, policy, strategist: ADDRESS_B })
       const leaf = computeScriptHash(result.commands, result.state, result.stateBitmap, result.callbacks)
       expect(SimpleMerkleTree.of(hashes).verify(leaf, result.proof)).to.equal(true)
+    })
+
+    it('carries no value on a payable action built for a multicall, which pays the batch from its own value', async () => {
+      const workflow = payableWorkflow(['submitQueuedAssets', 'submitQueuedAssets'])
+      const entry = { workflow, configurableValues: {} }
+      const centrifuge = { _estimate: () => of(123n) } as unknown as Centrifuge
+      const policy = [entry, { workflow: selfContainedWorkflow(), configurableValues: CONFIGURABLE }]
+      const result = await buildWorkflowExecuteParams({
+        centrifuge,
+        network,
+        entry,
+        policy,
+        strategist: ADDRESS_B,
+        batched: true,
+      })
+      expect(result.state).to.not.include(encodeWorkflowInputValue('uint256', '123'))
+      expect(result.state.filter((slot) => slot === encodeWorkflowInputValue('uint256', '0'))).to.have.length(2)
+      expect(result.value).to.equal(246n)
+      const hashes = await computeWorkflowGroupScriptHashes({ centrifuge, network, policy, strategist: ADDRESS_B })
+      const leaf = computeScriptHash(result.commands, result.state, result.stateBitmap, result.callbacks)
+      expect(SimpleMerkleTree.of(hashes).verify(leaf, result.proof)).to.equal(true)
+    })
+
+    describe('a vault request inside a multicall', () => {
+      const vaultPool = PoolId.from(14, 7)
+      const REGISTRY = '0x3333333333333333333333333333333333333333' as const
+      const submit = { target: '$target', selector: 'function submitQueuedAssets()', inputs: [], valueNonZero: true }
+      const request = { target: '$vault', selector: 'function requestDeposit()', inputs: [] }
+      const workflowOf = (overrides: Partial<MarketplaceWorkflow> = {}) =>
+        selfContainedWorkflow({
+          variables: { target: ADDRESS_A, vault: ADDRESS_B },
+          actions: [submit, request],
+          ...overrides,
+        } as Partial<MarketplaceWorkflow>)
+      const V3_3 = { protocolVersion: PROTOCOL_VERSION_V3_3, spokeRegistry: REGISTRY, contractAbis: ABIS_V3_3 }
+      const V3_2 = { protocolVersion: PROTOCOL_VERSION_V3_2, vaultRegistry: REGISTRY, contractAbis: ABIS_V3_2 }
+      const registered = async () => ({ poolId: vaultPool.raw, asset: ADDRESS_A })
+
+      function chain(context: object, read: (call: { address: string; functionName: string }) => Promise<unknown>) {
+        const estimate = sinon
+          .stub()
+          .callsFake((_from, _to, message) => of(message.type === MessageType.Request ? 1000n : 123n))
+        const readContract = sinon.stub().callsFake(read)
+        const centrifuge = {
+          _estimate: estimate,
+          getClient: () => of({ readContract }),
+          protocolContext: () => of(context),
+        } as unknown as Centrifuge
+        return { centrifuge, estimate, readContract }
+      }
+      function build(centrifuge: Centrifuge, batched: boolean, entry: PolicyEntry = { workflow: workflowOf() }) {
+        const policyEntry = { configurableValues: {}, ...entry }
+        return buildWorkflowExecuteParams({
+          centrifuge,
+          network,
+          entry: policyEntry,
+          policy: [policyEntry],
+          strategist: ADDRESS_B,
+          batched,
+        })
+      }
+      type PolicyEntry = { workflow: MarketplaceWorkflow; excludedActions?: number[] }
+
+      it('adds the request fee of the pool the vault belongs to, which the batch pays instead of the subsidy', async () => {
+        const { centrifuge, estimate, readContract } = chain(V3_3, registered)
+        const result = await build(centrifuge, true)
+        expect(result.value).to.equal(1123n)
+        expect(
+          readContract.calledOnceWith(
+            sinon.match({ address: REGISTRY, functionName: 'vaultDetails', args: [ADDRESS_B] })
+          )
+        ).to.equal(true)
+        const sent = estimate.getCalls().find((call) => call.args[2].type === MessageType.Request)!
+        expect(sent.args.slice(0, 2)).to.deep.equal([13, 14])
+        expect(sent.args[2].poolId.equals(vaultPool)).to.equal(true)
+      })
+
+      it('leaves the request to the subsidy outside a multicall, with no read of the registry', async () => {
+        const { centrifuge, readContract } = chain(V3_3, registered)
+        const result = await build(centrifuge, false)
+        expect(result.value).to.equal(123n)
+        expect(readContract.called).to.equal(false)
+      })
+
+      it('adds nothing for a target the v3.3 registry does not know, which answers an empty record', async () => {
+        const { centrifuge } = chain(V3_3, async () => ({ poolId: 0n, asset: zeroAddress }))
+        expect((await build(centrifuge, true)).value).to.equal(123n)
+      })
+
+      it('reads the pool from a vault the v3.2 registry knows, whose record names no pool', async () => {
+        const { centrifuge, readContract } = chain(V3_2, async ({ functionName }) =>
+          functionName === 'poolId' ? vaultPool.raw : { asset: ADDRESS_A }
+        )
+        expect((await build(centrifuge, true)).value).to.equal(1123n)
+        expect(readContract.calledWith(sinon.match({ address: ADDRESS_B, functionName: 'poolId' }))).to.equal(true)
+      })
+
+      it('adds nothing for a target the v3.2 registry does not know, which reverts', async () => {
+        const { centrifuge, readContract } = chain(V3_2, async () => {
+          throw new ContractFunctionRevertedError({ abi: ABIS_V3_2.VaultRegistry, functionName: 'vaultDetails' })
+        })
+        expect((await build(centrifuge, true)).value).to.equal(123n)
+        expect(readContract.calledOnce).to.equal(true)
+      })
+
+      it('refuses to build when the registry cannot be read, instead of sending too little', async () => {
+        const { centrifuge } = chain(V3_3, async () => {
+          throw new Error('rpc down')
+        })
+        await rejects(build(centrifuge, true), /rpc down/)
+      })
+
+      it('counts a payable vault request once, as the fee its own slot already estimates', async () => {
+        const { centrifuge, readContract } = chain(V3_3, registered)
+        const workflow = workflowOf({ actions: [submit, { ...request, valueNonZero: true }] })
+        expect((await build(centrifuge, true, { workflow })).value).to.equal(1123n)
+        expect(readContract.called).to.equal(false)
+      })
+
+      it('adds nothing for a vault request the entry excludes, which never runs', async () => {
+        const { centrifuge, readContract } = chain(V3_3, registered)
+        const workflow = workflowOf({ actions: [submit, { ...request, optional: true }] })
+        expect((await build(centrifuge, true, { workflow, excludedActions: [1] })).value).to.equal(123n)
+        expect(readContract.called).to.equal(false)
+      })
     })
 
     it('rejects execution of an entry outside the whitelisted policy', async () => {

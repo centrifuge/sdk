@@ -6,7 +6,6 @@ import {
   encodeAbiParameters,
   encodeFunctionData,
   maxUint128,
-  parseAbi,
 } from 'viem'
 import {
   ABIS_V3_2,
@@ -75,12 +74,10 @@ import { OnchainPM } from './OnchainPM.js'
 import { OnOffRampManager } from './OnOffRampManager.js'
 import type { OnOfframpManagerStatus, Pool, ShareManagerStatus } from './Pool.js'
 import { ShareClass } from './ShareClass.js'
+import { PROTOCOL_GUARDIAN_SAFE_ABI } from '../utils/protocolGuardian.js'
 
 /** `OnOffRampFactory` emits the first, the legacy `OnOfframpManagerFactory` the second. */
 const ON_OFF_RAMP_DEPLOY_EVENTS = ['DeployOnOffRamp', 'DeployOnOfframpManager'] as const
-
-/** The one ProtocolGuardian read `deploy()` makes; kept out of the generated set so a book's guardian ABI is not held to it. */
-const PROTOCOL_GUARDIAN_SAFE_ABI = parseAbi(['function safe() view returns (address)'])
 
 export enum VaultManagerTrustedCall {
   Valuation,
@@ -814,7 +811,7 @@ export class PoolNetwork extends Entity {
    */
   onOfframpManager(scId: ShareClassId) {
     return this._query(['onOfframpManager', scId.toString()], () =>
-      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.balanceSheetManagers()]).pipe(
+      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.spokeManagers()]).pipe(
         map(([deployedOnOffRampManagers, balanceSheetManagers]) => {
           if (!deployedOnOffRampManagers.length) {
             throw new Error('OnOffRampManager not found')
@@ -854,7 +851,7 @@ export class PoolNetwork extends Entity {
       this._protocolContext().pipe(
         switchMap(({ shareManager }) => {
           if (!shareManager) return of(null)
-          return this.pool.balanceSheetManagerStatus().pipe(
+          return this.pool.spokeManagerStatus().pipe(
             map((managers) => {
               const status = managers.find(
                 (manager) => manager.centrifugeId === this.centrifugeId && addressesEqual(manager.address, shareManager)
@@ -882,7 +879,7 @@ export class PoolNetwork extends Entity {
    */
   onOfframpManagerStatus(scId: ShareClassId): Query<OnOfframpManagerStatus[]> {
     return this._query(['onOfframpManagerStatus', scId.toString()], () =>
-      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.balanceSheetManagerStatus()]).pipe(
+      combineLatest([this._deployedOnOffRampManagers(scId), this.pool.spokeManagerStatus()]).pipe(
         map(([deployedOnOffRampManagers, managerStatus]) => {
           const statusByAddress = new Map(
             managerStatus
@@ -944,7 +941,7 @@ export class PoolNetwork extends Entity {
   private async _newestUnregisteredOnOffRamp(scId: ShareClassId) {
     const [ramps, balanceSheetManagers] = await Promise.all([
       firstValueFrom(this._deployedOnOffRampManagers(scId)),
-      firstValueFrom(this.pool.balanceSheetManagers()),
+      firstValueFrom(this.pool.spokeManagers()),
     ])
     const newest = newestOnOffRamp(ramps)
     if (!newest) {
@@ -1301,8 +1298,9 @@ export class PoolNetwork extends Entity {
    * is projected.
    *
    * Refuses when more than one is projected; the rows carry no block to order by.
+   * @internal
    */
-  private _deployedMerkleProofManagerAddress() {
+  _deployedMerkleProofManagerAddress() {
     return this._root._queryData(
       'merkleProofManagers',
       { poolId: this.pool.id.toString(), centrifugeId: this.centrifugeId.toString() },

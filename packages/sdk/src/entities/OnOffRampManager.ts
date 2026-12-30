@@ -1,5 +1,5 @@
 import type { OffRampAddressRow, OffRampRelayerRow, OnRampAssetRow } from '@centrifuge/queries/core'
-import { combineLatest, concat, defer, from, map, of, switchMap, type Observable } from 'rxjs'
+import { combineLatest, concat, defer, EMPTY, from, map, of, switchMap, type Observable } from 'rxjs'
 import { encodeFunctionData, getContract, isAddressEqual, type TransactionReceipt } from 'viem'
 import { encodeOnOffRampPayload, type OnOffRampPayload } from '@centrifuge/protocol'
 import { Centrifuge, type SdkProtocolContext } from '../Centrifuge.js'
@@ -56,7 +56,8 @@ export class OnOffRampManager extends Entity {
   }
 
   /**
-   * Get the receivers of an OnOffRampManager
+   * Get the receivers of an OnOffRampManager. `isEnabled` is the receiver's state on the spoke: a disabled receiver
+   * stays in the list with `false`, and a receiver just enabled from the hub reads `false` until the spoke applies it.
    */
   receivers() {
     return this._query(['receivers'], () =>
@@ -75,11 +76,20 @@ export class OnOffRampManager extends Entity {
               // the whole list down with it.
               items
                 .filter((item): item is OffRampAddressRow & { asset: { id: string } } => item.asset !== null)
-                .map((item) => ({
-                  assetAddress: item.assetAddress,
-                  receiverAddress: item.receiverAddress,
-                  assetId: new AssetId(item.asset.id),
-                }))
+                .map((item) => {
+                  // A backend older than the flag serves none; passed on, every receiver would read as disabled.
+                  if (typeof item.isEnabled !== 'boolean') {
+                    throw new Error(
+                      `The indexer returned off-ramp receiver ${item.receiverAddress} without a boolean isEnabled.`
+                    )
+                  }
+                  return {
+                    assetAddress: item.assetAddress,
+                    receiverAddress: item.receiverAddress,
+                    isEnabled: item.isEnabled,
+                    assetId: new AssetId(item.asset.id),
+                  }
+                })
           )
         )
       )
@@ -196,8 +206,9 @@ export class OnOffRampManager extends Entity {
     return this._transact(
       (ctx) => {
         assertCrosschainMessagingEnabled(self.network.centrifugeId)
+        // Built inline while batching or planning, so the hub update is part of the batch or the plan.
         const hubUpdate = (accountingAssetId: AssetId | null) =>
-          ctx.isBatching
+          ctx.isBatching || ctx.plan
             ? from(self._hubRampSteps(ctx, update, accountingAssetId))
             : self._transact(
                 (hubCtx) => self._hubRampSteps(hubCtx, update, accountingAssetId),
@@ -208,6 +219,12 @@ export class OnOffRampManager extends Entity {
           switchMap((accounting) => {
             if (!accounting || accounting.assetId) return hubUpdate(accounting?.assetId ?? null)
             // A build or batch cannot register on another chain before constructing its hub call.
+            if (ctx.plan) {
+              // The hub update needs the asset id the registration's receipt reports, so it is planned by its title.
+              ctx.plan.push({ title: 'Register asset', centrifugeId: self.network.centrifugeId })
+              ctx.plan.push({ title: update.title, centrifugeId: self.network.pool.centrifugeId })
+              return EMPTY
+            }
             if (ctx.isBatching) {
               throw new Error(
                 `Accounting token ${accounting.accountingToken} (tokenId ${accounting.tokenId}) is not registered on spoke ${accounting.spoke}. Register it with registerAsset, passing the pool's PoolId (${self.network.pool.id}) as { poolId }, before building or batching the ramp update so notifyAssetPrice can be included.`

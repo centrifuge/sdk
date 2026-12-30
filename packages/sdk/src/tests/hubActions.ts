@@ -64,6 +64,13 @@ const candidatePolicy = '0x1010101010101010101010101010101010101010' as HexStrin
 const oracleValuation = '0x6666666666666666666666666666666666666666' as HexString
 const transferHook = '0x7777777777777777777777777777777777777777' as HexString
 const accountingAssetId = AssetId.from(SPOKE, 7)
+const bridgeTransfer = {
+  originCentrifugeId: SPOKE,
+  targetCentrifugeId: HUB,
+  sender: who,
+  receiver: ramp,
+  amount: new Balance(5_000n, 18),
+}
 const salt = `0x${'ab'.repeat(32)}` as HexString
 const members = [
   { address: who, validUntil: 4_000_000_000, centrifugeId: SPOKE },
@@ -179,7 +186,6 @@ export const HUB_ACTIONS: HubAction[] = [
   {
     name: 'Pool.updateOracleValuationFeeder',
     covers: ['managerCall'],
-    skipMessages: 'the entity declares no message for a managerCall that stays on the hub chain, which costs nothing',
     setup(centrifuge) {
       const pool = new Pool(centrifuge, pool33Id)
       return { pool, write: () => pool.updateOracleValuationFeeder(oracleValuation, SPOKE, who, true) }
@@ -504,6 +510,25 @@ export const HUB_ACTIONS: HubAction[] = [
       return { pool, write: () => shareClass.updateHookManager(SPOKE, who) }
     },
   },
+  ...(
+    [
+      ['setBridgeLimit', (shareClass: ShareClass) => shareClass.setBridgeLimit(SPOKE, new Balance(1_000n, 18), 3_600)],
+      ['setBridgePaused', (shareClass: ShareClass) => shareClass.setBridgePaused(true)],
+      ['authorizeBridgeTransfer', (shareClass: ShareClass) => shareClass.authorizeBridgeTransfer(bridgeTransfer)],
+      [
+        'cancelBridgeTransferAuthorizations',
+        (shareClass: ShareClass) => shareClass.cancelBridgeTransferAuthorizations(bridgeTransfer),
+      ],
+    ] as const
+  ).map(([method, write]): HubAction => ({
+    name: `ShareClass.${method}`,
+    covers: ['managerCall'],
+    reads: { decimals: 18, bridgingHook: ctx(pool33Id, '3.3').addresses.bridgeCircuitBreaker },
+    setup(centrifuge) {
+      const { pool, shareClass } = entitiesOf(centrifuge)
+      return { pool, write: () => write(shareClass) }
+    },
+  })),
   {
     name: 'ShareClass.updateHookAndValuation',
     covers: ['managerCall'],
