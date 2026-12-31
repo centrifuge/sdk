@@ -1,3 +1,88 @@
 import type { GatewaySweepRecord } from './MigrationInputs.js'
 
-export const MAINNET_GATEWAY_SWEEPS: readonly GatewaySweepRecord[] = []
+export const MAINNET_GATEWAY_SWEEPS: readonly GatewaySweepRecord[] = [
+  {
+    centrifugeId: 1,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '24319303',
+    readTo: '26748972',
+    logs: [],
+  },
+  {
+    centrifugeId: 2,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '41362298',
+    readTo: '77585920',
+    logs: [],
+  },
+  {
+    centrifugeId: 3,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '425757109',
+    readTo: '538310465',
+    logs: [],
+  },
+  {
+    centrifugeId: 4,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '48512998',
+    readTo: '115940057',
+    logs: [],
+  },
+  {
+    centrifugeId: 5,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '76719845',
+    readTo: '104517669',
+    logs: [],
+  },
+  {
+    centrifugeId: 6,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '77734397',
+    readTo: '142531596',
+    logs: [],
+  },
+  {
+    centrifugeId: 9,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '25782506',
+    readTo: '55357576',
+    logs: [],
+  },
+  {
+    centrifugeId: 10,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '147002501',
+    readTo: '161554160',
+    logs: [],
+  },
+  {
+    centrifugeId: 11,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '51882525',
+    readTo: '135548518',
+    logs: [],
+  },
+  {
+    centrifugeId: 12,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '3193872',
+    readTo: '27023677',
+    logs: [],
+  },
+  {
+    centrifugeId: 13,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '67075319',
+    readTo: '79938025',
+    logs: [],
+  },
+  {
+    centrifugeId: 14,
+    gateway: '0x19a524d03aa94ecee41a80341537bcfcb47d3172',
+    fromBlock: '20853971',
+    readTo: '39228609',
+    logs: [],
+  },
+]

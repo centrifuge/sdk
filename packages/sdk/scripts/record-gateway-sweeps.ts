@@ -15,20 +15,25 @@ const chains = Object.keys(book.networks.mainnet.chains)
   .filter((centrifugeId) => registry.versionsForChain('mainnet', centrifugeId).includes('3.2'))
   .sort((a, b) => a - b)
 
-gatewaySweepsOf(root).progress$.subscribe((sweeps) => {
-  for (const sweep of sweeps) {
-    console.log(`${sweep.centrifugeId}: ${sweep.status} ${sweep.readTo} of ${sweep.head}`)
-  }
-})
+const roots = chains.map(() => new Centrifuge({ environment: 'mainnet', rpcUrls }))
+roots.forEach((chainRoot) =>
+  gatewaySweepsOf(chainRoot).progress$.subscribe((sweeps) => {
+    for (const sweep of sweeps) {
+      console.log(`${sweep.centrifugeId}: ${sweep.status} ${sweep.readTo} of ${sweep.head}`)
+    }
+  })
+)
 
-const results = await Promise.allSettled(chains.map((centrifugeId) => sweepGatewayOf(root, centrifugeId, poolId)))
+const results = await Promise.allSettled(
+  chains.map((centrifugeId, i) => sweepGatewayOf(roots[i]!, centrifugeId, poolId))
+)
 const failed = chains.filter((_, i) => results[i]!.status === 'rejected')
 results.forEach((result, i) => {
   if (result.status === 'rejected') console.error(`${chains[i]}: ${String(result.reason)}`)
 })
 
-const record = gatewaySweepsOf(root)
-  .record()
+const record = roots
+  .flatMap((chainRoot) => gatewaySweepsOf(chainRoot).record())
   .sort((a, b) => a.centrifugeId - b.centrifugeId)
 await writeFile(
   out,
